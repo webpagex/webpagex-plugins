@@ -1,0 +1,56 @@
+{
+  "repository": "webpagex/webpagex",
+  "commit": "d1048929eb31441702b41d7b906c404cf22914d7",
+  "files": [
+    {
+      "upstream": "scripts/ecosystem/verify-skill-bundle.mjs",
+      "vendored": "src/verify-skill-bundle.mjs",
+      "sha256": "437abf794f760e814cb12cbca2cd7270eff1e62afb46e76b6455658ba6f334ad"
+    },
+    {
+      "upstream": "scripts/ecosystem/lib/skill-bundle-verify.mjs",
+      "vendored": "src/lib/skill-bundle-verify.mjs",
+      "sha256": "f3feec3583b54087f736319870a0a4088b815be223a29969197e31a7c1ffd6f9"
+    },
+    {
+      "upstream": "scripts/ecosystem/lib/wpx-contracts.mjs",
+      "vendored": "src/lib/wpx-contracts.mjs",
+      "sha256": "2bc150875a41045f4dbd6d073f67aced220a178f7a52b36ec65364d3fa4fde3c"
+    },
+    {
+      "upstream": "schemas/pcv.v1.json",
+      "vendored": "schemas/pcv.v1.json",
+      "sha256": "089aeb8d4c1f5c150d8f384319a33fccf879ad01d04f7fea19662b896a4162e1"
+    },
+    {
+      "upstream": "schemas/ecosystem/v1/skill-manifest.schema.json",
+      "vendored": "schemas/ecosystem/v1/skill-manifest.schema.json",
+      "sha256": "b88aaa5bef54137c03fc613f9e08f71108409f16b2baaa90bc4814c1ddaa93f2"
+    },
+    {
+      "upstream": "schemas/ecosystem/v1/skill-bundle-attestation.schema.json",
+      "vendored": "schemas/ecosystem/v1/skill-bundle-attestation.schema.json",
+      "sha256": "7f5b7eedc81cb90e87667c3b2e2f66f377981691c261c10416fd58d916eecdfd"
+    },
+    {
+      "upstream": "schemas/ecosystem/v1/catalog-trust-root.schema.json",
+      "vendored": "schemas/ecosystem/v1/catalog-trust-root.schema.json",
+      "sha256": "87a0c4dfe2e732a04c46fd1b6b3734111435f6a3a3e8aba4e3bb69ea6adfb200"
+    },
+    {
+      "upstream": "schemas/ecosystem/v1/catalog-snapshot.schema.json",
+      "vendored": "schemas/ecosystem/v1/catalog-snapshot.schema.json",
+      "sha256": "846dd8a1cd0a4971365c8a19feb371252f07a53e354401048106139f1d29bb1b"
+    },
+    {
+      "upstream": "schemas/ecosystem/v1/catalog-index.schema.json",
+      "vendored": "schemas/ecosystem/v1/catalog-index.schema.json",
+      "sha256": "01b530e8b136f04ec22e2c5527f185f5059305b7f145388ef5085027ac64272a"
+    },
+    {
+      "upstream": "schemas/ecosystem/v1/catalog-advisories.schema.json",
+      "vendored": "schemas/ecosystem/v1/catalog-advisories.schema.json",
+      "sha256": "b2358c9457e14963e8fb29b585a95727bc4c2cacb2e207734569c55f62e4244a"
+    }
+  ]
+}

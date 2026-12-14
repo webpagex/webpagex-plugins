@@ -1,0 +1,19 @@
+{
+  "inventoryVersion": 1,
+  "pcv": "1.0.0",
+  "abilityCatalogDigest": "6sJSNSwFhe3LcQdlHk_YzTqxcJMVi7ceBNWTr9QOXEc",
+  "blockFormat": "webpagex.blocks.v1",
+  "digestProfiles": [
+    "wpx.approval-binding.v1",
+    "wpx.media-bytes.v1",
+    "wpx.revision-evidence.v1",
+    "wpx.revision-public-content.v1"
+  ],
+  "mcpProfile": "2026-07-28",
+  "pluginApiLevel": 2,
+  "pluginTaskProtocol": "wpx-plugin-task/1",
+  "themeApiVersion": "2",
+  "staticDocumentProfile": "static-document/v1",
+  "skillBundleFormat": "wpx.skill-bundle.v1",
+  "signatureProfile": "wpx.dsse-ed25519-jcs.v1"
+}

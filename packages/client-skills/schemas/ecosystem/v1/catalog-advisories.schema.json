@@ -1,0 +1,351 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.webpagex.dev/ecosystem/catalog-advisories/v1",
+  "title": "Signed Catalog Security Advisories v1",
+  "description": "Structured security advisories and verifiable revocations scoped by artifact kind and namespace/slug (ADR-0054, NFR-SEC-006).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "catalogVersion",
+    "generatedAt",
+    "advisories"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "catalogVersion": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "generatedAt": {
+      "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+    },
+    "advisories": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 5000,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/pluginAdvisory"
+          },
+          {
+            "$ref": "#/$defs/themeAdvisory"
+          },
+          {
+            "$ref": "#/$defs/skillAdvisory"
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "advisoryId": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 32,
+      "pattern": "^WPX-ADV-[0-9]{4}-[0-9]{4,}$"
+    },
+    "artifactId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 105,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+    },
+    "severity": {
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ]
+    },
+    "action": {
+      "enum": [
+        "warn",
+        "revoke"
+      ]
+    },
+    "pluginAdvisory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "advisoryId",
+        "kind",
+        "artifactId",
+        "severity",
+        "action",
+        "issuedAt",
+        "reason"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "affectedVersionRange"
+          ],
+          "properties": {
+            "affectedVersionRange": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "required": [
+            "affectedDigests"
+          ],
+          "properties": {
+            "affectedDigests": {
+              "type": "array"
+            }
+          }
+        }
+      ],
+      "properties": {
+        "advisoryId": {
+          "$ref": "#/$defs/advisoryId"
+        },
+        "kind": {
+          "const": "plugin"
+        },
+        "artifactId": {
+          "$ref": "#/$defs/artifactId"
+        },
+        "severity": {
+          "$ref": "#/$defs/severity"
+        },
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "issuedAt": {
+          "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "affectedVersionRange": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "affectedDigests": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "profile",
+              "algorithm",
+              "digest"
+            ],
+            "properties": {
+              "profile": {
+                "const": "wpx.plugin-release.v1"
+              },
+              "algorithm": {
+                "const": "sha-256"
+              },
+              "digest": {
+                "type": "string",
+                "minLength": 43,
+                "maxLength": 43,
+                "pattern": "^[A-Za-z0-9_-]{43}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "themeAdvisory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "advisoryId",
+        "kind",
+        "artifactId",
+        "severity",
+        "action",
+        "issuedAt",
+        "reason"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "affectedVersionRange"
+          ],
+          "properties": {
+            "affectedVersionRange": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "required": [
+            "affectedDigests"
+          ],
+          "properties": {
+            "affectedDigests": {
+              "type": "array"
+            }
+          }
+        }
+      ],
+      "properties": {
+        "advisoryId": {
+          "$ref": "#/$defs/advisoryId"
+        },
+        "kind": {
+          "const": "theme"
+        },
+        "artifactId": {
+          "$ref": "#/$defs/artifactId"
+        },
+        "severity": {
+          "$ref": "#/$defs/severity"
+        },
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "issuedAt": {
+          "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "affectedVersionRange": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "affectedDigests": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "profile",
+              "algorithm",
+              "digest"
+            ],
+            "properties": {
+              "profile": {
+                "const": "wpx.theme-release.v2"
+              },
+              "algorithm": {
+                "const": "sha-256"
+              },
+              "digest": {
+                "type": "string",
+                "minLength": 43,
+                "maxLength": 43,
+                "pattern": "^[A-Za-z0-9_-]{43}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "skillAdvisory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "advisoryId",
+        "kind",
+        "artifactId",
+        "severity",
+        "action",
+        "issuedAt",
+        "reason"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "affectedVersionRange"
+          ],
+          "properties": {
+            "affectedVersionRange": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "required": [
+            "affectedDigests"
+          ],
+          "properties": {
+            "affectedDigests": {
+              "type": "array"
+            }
+          }
+        }
+      ],
+      "properties": {
+        "advisoryId": {
+          "$ref": "#/$defs/advisoryId"
+        },
+        "kind": {
+          "const": "skill"
+        },
+        "artifactId": {
+          "$ref": "#/$defs/artifactId"
+        },
+        "severity": {
+          "$ref": "#/$defs/severity"
+        },
+        "action": {
+          "$ref": "#/$defs/action"
+        },
+        "issuedAt": {
+          "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "affectedVersionRange": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "affectedDigests": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "profile",
+              "algorithm",
+              "digest"
+            ],
+            "properties": {
+              "profile": {
+                "const": "wpx.skill-bundle.v1"
+              },
+              "algorithm": {
+                "const": "sha-256"
+              },
+              "digest": {
+                "type": "string",
+                "minLength": 43,
+                "maxLength": 43,
+                "pattern": "^[A-Za-z0-9_-]{43}$"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

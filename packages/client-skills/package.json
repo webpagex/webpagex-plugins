@@ -1,0 +1,39 @@
+{
+  "name": "wpx-client-skills",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-credential Client Skill bundle verifier, source validator, and reference Skills for WebpageX (ADR-0055, ADR-0059).",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/webpagex/webpagex-plugins.git",
+    "directory": "packages/client-skills"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "exports": {
+    ".": "./src/lib/skill-bundle-verify.mjs",
+    "./verify-cli": "./src/verify-skill-bundle.mjs",
+    "./validate-source": "./src/validate-skill-source.mjs",
+    "./contracts": "./src/lib/wpx-contracts.mjs",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "wpx-verify-skill": "src/verify-skill-bundle.mjs",
+    "wpx-validate-skill-source": "src/validate-skill-source.mjs"
+  },
+  "files": [
+    "src/",
+    "schemas/",
+    "skills/",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "UPSTREAM.json"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "fixtureVersion": 1,
+  "scenario": "synthetic-astro-collection-sync",
+  "commands": [
+    "wpx-astro check",
+    "wpx-astro push",
+    "wpx-astro publish"
+  ],
+  "requiredExitZeroOnCleanCheck": true,
+  "expectedPendingResolution": "rerun-with-stored-idempotency-key",
+  "stopOnDispositions": [
+    "requires-approval",
+    "deny"
+  ],
+  "stopOnExitCodes": {
+    "auth": 3,
+    "quota": 4,
+    "legalHold": 5,
+    "conflict": 6
+  }
+}

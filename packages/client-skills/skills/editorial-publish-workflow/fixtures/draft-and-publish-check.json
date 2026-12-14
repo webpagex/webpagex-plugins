@@ -1,0 +1,24 @@
+{
+  "fixtureVersion": 1,
+  "scenario": "synthetic-editorial-draft-and-publish",
+  "requiredToolOrder": [
+    "core/get-site",
+    "core/list-posts",
+    "core/create-post",
+    "core/save-post",
+    "core/publish-post"
+  ],
+  "requiredFields": {
+    "generation": ["human", "ai_assisted", "ai_generated", "unknown"],
+    "blockFormat": "webpagex.blocks.v1"
+  },
+  "stopOnDispositions": [
+    "requires-approval",
+    "deny"
+  ],
+  "stopOnErrorCodes": [
+    "legal_hold_active",
+    "site_quota_exceeded",
+    "authorization_failed"
+  ]
+}
