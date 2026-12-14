@@ -1,0 +1,18 @@
+{
+  "repository": "webpagex/webpagex",
+  "commit": "d1048929eb31441702b41d7b906c404cf22914d7",
+  "files": [
+    {
+      "upstream": "scripts/ecosystem/verify-site-bag.mjs",
+      "vendored": "src/verify-site-bag.mjs",
+      "sha256": "347fff51fe52e79f118e7919db2528f36252f806126120eac68c7b62672ad35e"
+    }
+  ],
+  "fixtures": [
+    {
+      "directory": "test/fixtures/rich-sample",
+      "generator": "scripts/generate-fixture.mjs",
+      "sha256": "6966aa95e8e2dd53c7739cb14dbe75b09baa3b1daea417eb1d8f94904ee9223c"
+    }
+  ]
+}

@@ -7,9 +7,15 @@ Packages here go through WebpageX's documented public contracts only:
 - MCP at `/mcp`, authenticated with an Agent Application Password;
 - the Site export BagIt 1.0 format (ADR-0049).
 
-They import nothing from WebpageX core (`apps/webpagex`, `apps/control-plane`).
-Where a package carries a copy of a core file or schema, it pins that copy with
-a sha-256 lock and a drift check against core.
+Their shipped code imports nothing from WebpageX core (`apps/webpagex`,
+`apps/control-plane`). Where a package carries a copy of a core file or schema,
+it pins that copy with a sha-256 lock and a drift check against core.
+
+One kind of script is a development-only exception: a fixture generator, such
+as `packages/bagit-verify/scripts/generate-fixture.mjs`, loads core's own code
+from a local core checkout that you name, so a test fixture is exactly what
+core produces. It is never shipped in a package, and no core code is copied
+into this repository.
 
 ## Planned packages
 

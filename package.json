@@ -1,0 +1,16 @@
+{
+  "name": "webpagex-plugins",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "node --test \"packages/*/test/*.test.mjs\" \"scripts/*.test.mjs\"",
+    "check:upstream": "node scripts/check-upstream.mjs"
+  }
+}
