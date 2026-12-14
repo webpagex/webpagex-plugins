@@ -1,0 +1,34 @@
+{
+  "name": "wpx-astro",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Send an Astro content collection's Markdown entries to a WebpageX Site as Posts, over MCP.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/webpagex/webpagex-plugins.git",
+    "directory": "packages/astro-builder"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "exports": {
+    ".": "./src/cli.mjs",
+    "./markdown": "./src/markdown.mjs",
+    "./mcp-client": "./src/mcp-client.mjs",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "wpx-astro": "bin/wpx-astro.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  }
+}

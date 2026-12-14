@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { compileMarkdown, MarkdownError, parseInline, splitFrontmatter } from "../src/markdown.mjs";
+import { buildPost, digestOf } from "../src/post.mjs";
+
+const text = (value, marks = {}) => ({ type: "text", value, ...marks });
+const blocks = markdown => compileMarkdown(markdown).blocks;
+
+describe("frontmatter", () => {
+  test("reads scalars, quoted strings and flow lists", () => {
+    const { data, body, bodyStartLine } = splitFrontmatter("---\ntitle: \"A: b\"\nslug: 'it''s'\ndraft: true\ncount: 3\ntags: [x, \"y z\"]\n# comment\n---\nBody\n");
+    assert.deepEqual(data, { title: "A: b", slug: "it's", draft: true, count: 3, tags: ["x", "y z"] });
+    assert.equal(body, "Body\n");
+    assert.equal(bodyStartLine, 9);
+  });
+
+  test("handles CRLF and a byte order mark", () => {
+    const { data, body } = splitFrontmatter("\uFEFF---\r\ntitle: A\r\n---\r\nBody\r\n");
+    assert.deepEqual(data, { title: "A" });
+    assert.equal(body, "Body\n");
+  });
+
+  test("a file without frontmatter is all body", () => {
+    assert.deepEqual(splitFrontmatter("Just text\n"), { data: {}, body: "Just text\n", bodyStartLine: 1 });
+  });
+
+  for (const [name, source, expected] of [
+    ["unclosed", "---\ntitle: A\n", /not closed/],
+    ["a duplicate key", "---\ntitle: A\ntitle: B\n---\n", /line 3: frontmatter key title appears twice/],
+    ["a nested map", "---\nseo:\n  title: A\n---\n", /line 3: frontmatter lines must be/],
+    ["a bad quoted string", "---\ntitle: \"\\x\"\n---\n", /invalid double-quoted string/],
+  ]) {
+    test(`refuses ${name}`, () => assert.throws(() => splitFrontmatter(source), expected));
+  }
+});
+
+describe("inline", () => {
+  const cases = [
+    ["plain", "Hello", [text("Hello")]],
+    ["bold and italic", "a **b** *c* _d_ __e__", [text("a "), text("b", { bold: true }), text(" "), text("c", { italic: true }), text(" "), text("d", { italic: true }), text(" "), text("e", { bold: true })]],
+    ["nested marks", "**bold *both***", [text("bold ", { bold: true }), text("both", { bold: true, italic: true })]],
+    ["bold inside italic", "*it **b** c*", [text("it ", { italic: true }), text("b", { bold: true, italic: true }), text(" c", { italic: true })]],
+    ["triple stars", "***x***", [text("x", { bold: true, italic: true })]],
+    ["a star inside code does not close", "*a `*` b*", [text("a ", { italic: true }), text("*", { italic: true, code: true }), text(" b", { italic: true })]],
+    ["strikethrough", "~~gone~~", [text("gone", { strikethrough: true })]],
+    ["code keeps markup literal", "`a *b* [c](d)`", [text("a *b* [c](d)", { code: true })]],
+    ["double backtick code", "``a ` b``", [text("a ` b", { code: true })]],
+    ["escapes", "\\*not\\* \\[x\\]", [text("*not* [x]")]],
+    ["underscores inside words", "snake_case_name", [text("snake_case_name")]],
+    ["lone stars", "2 * 3 * 4", [text("2 * 3 * 4")]],
+    ["a link drops its fragment", "[go](https://example.com/a?b=1#top \"Title\")", [{ type: "link", href: "https://example.com/a?b=1", text: "go", title: "Title" }]],
+    ["a bare host gets a path", "[go](https://Example.COM)", [{ type: "link", href: "https://example.com/", text: "go" }]],
+    ["soft breaks become spaces", "one\ntwo", [text("one two")]],
+    ["hard breaks", "one\\\ntwo  \nthree", [text("one"), { type: "hard-break" }, text("two"), { type: "hard-break" }, text("three")]],
+  ];
+  for (const [name, source, expected] of cases) {
+    test(name, () => assert.deepEqual(parseInline(source, 1), expected));
+  }
+
+  test("long text is split at the schema's 4096-character limit", () => {
+    const nodes = parseInline("x".repeat(5000), 1);
+    assert.deepEqual(nodes.map(node => node.value.length), [4096, 904]);
+  });
+
+  for (const [name, source, expected] of [
+    ["an image", "![a](https://e.example/a.png)", /images are not supported yet/],
+    ["inline HTML", "a <b>c</b>", /inline HTML/],
+    ["a reference link", "[a][b]", /only inline links/],
+    ["a relative link", "[a](/x)", /absolute http\(s\) URL/],
+    ["a mailto link", "[a](mailto:x@example.com)", /must be http\(s\)/],
+    ["credentials in a link", "[a](https://u:p@example.com/)", /credentials/],
+    ["an IP-literal with odd characters", "[a](https://exa_mple.com/)", /not a public http\(s\) URL/],
+    ["unclosed code", "`a", /unclosed inline code/],
+    ["too many pieces", Array.from({ length: 70 }, () => "**a** b").join(" "), /more than 128 inline pieces/],
+  ]) {
+    test(`refuses ${name}`, () => assert.throws(() => parseInline(source, 7), error => error instanceof MarkdownError && error.line === 7 && expected.test(error.message)));
+  }
+});
+
+describe("blocks", () => {
+  test("headings, paragraphs, separators and code", () => {
+    assert.deepEqual(blocks("## Two\n\nText here.\n\n---\n\n```JS\nlet a = 1;\n\nlet b;\n```\n\n###### Six ##\n\n```\nplain\n```"), [
+      { type: "core/heading", version: 1, level: 2, content: [text("Two")] },
+      { type: "core/paragraph", version: 1, content: [text("Text here.")] },
+      { type: "core/separator", version: 1 },
+      { type: "core/code", version: 1, code: "let a = 1;\n\nlet b;", language: "js" },
+      { type: "core/heading", version: 1, level: 6, content: [text("Six")] },
+      { type: "core/code", version: 1, code: "plain" },
+    ]);
+  });
+
+  test("lists nest by indentation and keep their start number", () => {
+    assert.deepEqual(blocks("- a\n- b\n  - b1\n    continued\n  - b2\n- c\n\n5. five\n6. six"), [
+      {
+        type: "core/list", version: 1, ordered: false, items: [
+          { content: [text("a")] },
+          { content: [text("b")], children: [{ content: [text("b1 continued")] }, { content: [text("b2")] }] },
+          { content: [text("c")] },
+        ],
+      },
+      { type: "core/list", version: 1, ordered: true, items: [{ content: [text("five")] }, { content: [text("six")] }], start: 5 },
+    ]);
+  });
+
+  test("a loose list stays one list", () => {
+    assert.equal(blocks("- a\n\n- b\n\n- c").length, 1);
+  });
+
+  test("quotes take an optional citation", () => {
+    assert.deepEqual(blocks("> Be *brief*.\n>\n> -- Someone\n\n> Alone"), [
+      { type: "core/quote", version: 1, content: [text("Be "), text("brief", { italic: true }), text(".")], citation: [text("Someone")] },
+      { type: "core/quote", version: 1, content: [text("Alone")] },
+    ]);
+  });
+
+  test("line numbers count from the first body line", () => {
+    assert.throws(() => compileMarkdown("ok\n\n# no", { firstLine: 10 }), /line 12: use the title frontmatter/);
+  });
+
+  for (const [name, source, expected] of [
+    ["an HTML block", "<section>\n</section>", /HTML blocks/],
+    ["a table", "| a | b |\n|---|---|", /tables are not supported yet/],
+    ["a reference definition", "[a]: https://example.com/", /reference-style/],
+    ["indented code", "    code", /indented code/],
+    ["an unclosed fence", "```\ncode", /unclosed code fence/],
+    ["a setext heading", "Title\n=====", /setext headings/],
+    ["a nested quote", "> > deep", /quotes may hold only text/],
+    ["a quote with a list", "> - item", /quotes may hold only text/],
+    ["a quote with two paragraphs", "> a\n>\n> b", /one paragraph and an optional/],
+    ["an odd code language", "```c sharp\nx\n```", /one language and nothing else/],
+    ["a too-deep list", Array.from({ length: 9 }, (_, depth) => `${"  ".repeat(depth)}- x`).join("\n"), /nest too deeply/],
+    ["too many list items", Array.from({ length: 65 }, () => "- x").join("\n"), /more than 64 items/],
+    ["too many blocks", Array.from({ length: 257 }, () => "x").join("\n\n"), /more than 256 blocks/],
+    ["an ordered list that starts too high", "10001. x", /start between 1 and 10000/],
+  ]) {
+    test(`refuses ${name}`, () => assert.throws(() => compileMarkdown(source), expected));
+  }
+});
+
+describe("post", () => {
+  const source = "---\ntitle: Hello\ngeneration: ai_assisted\ndescription: Short\ncategoryIds: [019b0000-0000-7000-8000-000000000c01]\npubDate: 2026-01-01\n---\nBody text.\n";
+
+  test("builds a whole post-content/v1 document", () => {
+    const post = buildPost("blog/Hello.md", source, { locale: "en-GB", tagIds: ["019b0000-0000-7000-8000-000000000d01"] });
+    assert.deepEqual(post.content, {
+      postType: { key: "article", schemaVersion: 1 },
+      locale: "en-GB",
+      slug: "blog-hello",
+      title: "Hello",
+      generation: "ai_assisted",
+      body: { format: "webpagex.blocks.v1", blocks: [{ type: "core/paragraph", version: 1, content: [text("Body text.")] }] },
+      sources: [],
+      claims: [],
+      media: [],
+      excerpt: "Short",
+    });
+    assert.deepEqual(post.categoryIds, ["019b0000-0000-7000-8000-000000000c01"]);
+    assert.deepEqual(post.tagIds, ["019b0000-0000-7000-8000-000000000d01"]);
+    assert.deepEqual(post.ignored, ["pubDate"]);
+    assert.equal(post.draft, false);
+  });
+
+  test("the digest follows the content and nothing else", () => {
+    const a = buildPost("a.md", source, { locale: "en" });
+    assert.equal(buildPost("a.md", source.replace("pubDate: 2026-01-01", "pubDate: 2027-01-01"), { locale: "en" }).digest, a.digest);
+    assert.notEqual(buildPost("a.md", source.replace("Body text.", "Body text!"), { locale: "en" }).digest, a.digest);
+    assert.notEqual(buildPost("a.md", source, { locale: "de" }).digest, a.digest);
+    assert.equal(digestOf({ b: 1, a: [2, { d: 3, c: 4 }] }), digestOf({ a: [2, { c: 4, d: 3 }], b: 1 }));
+  });
+
+  test("short posts and pages follow their type's narrower rules", () => {
+    const short = "---\ntitle: Note\ngeneration: human\npostType: short-post\n---\n";
+    assert.equal(buildPost("s.md", `${short}One.\n\nTwo.\n`, { locale: "en", categoryIds: ["019b0000-0000-7000-8000-000000000c01"] }).categoryIds.length, 0);
+    assert.throws(() => buildPost("s.md", `${short}## Heading\n`, { locale: "en" }), /a short-post holds only paragraphs, not core\/heading/);
+    assert.throws(() => buildPost("s.md", `${short}${Array.from({ length: 9 }, () => "x").join("\n\n")}\n`, { locale: "en" }), /at most 8 blocks/);
+    assert.throws(() => buildPost("s.md", short.replace("Note", "x".repeat(121)), { locale: "en" }), /short-post title is limited to 120/);
+    assert.throws(() => buildPost("s.md", short.replace("short-post\n", `short-post\ndescription: ${"x".repeat(201)}\n`) + "One.", { locale: "en" }), /short-post excerpt is limited to 200/);
+    assert.throws(() => buildPost("p.md", "---\ntitle: P\ngeneration: human\npostType: page\ntagIds: [019b0000-0000-7000-8000-000000000d01]\n---\nx\n", { locale: "en" }), /a page has no categories or tags/);
+  });
+
+  for (const [name, change, expected] of [
+    ["an unknown generation", s => s.replace("ai_assisted", "robot"), /generation: one of human, ai_assisted, ai_generated, unknown/],
+    ["a long title", s => s.replace("title: Hello", `title: ${"x".repeat(201)}`), /title of 1 to 200/],
+    ["a long excerpt", s => s.replace("description: Short", `description: ${"x".repeat(501)}`), /excerpt is limited to 500/],
+    ["no locale", s => s, /a locale such as en/],
+    ["a bad locale", s => s.replace("---\nBody", "locale: english\n---\nBody"), /a locale such as en/],
+    ["a duplicate category", s => s.replace("c01]", "c01, 019b0000-0000-7000-8000-000000000c01]"), /lists an id twice/],
+    ["a non-boolean draft", s => s.replace("---\nBody", "draft: yes\n---\nBody"), /draft must be true or false/],
+  ]) {
+    test(`refuses ${name}`, () => assert.throws(() => buildPost("a.md", change(source), name === "no locale" || name === "a bad locale" ? {} : { locale: "en" }), expected));
+  }
+});

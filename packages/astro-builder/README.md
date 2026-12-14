@@ -1,0 +1,134 @@
+# wpx-astro
+
+Sends the Markdown entries of an Astro content collection to a WebpageX Site
+as Posts, through the Site's MCP endpoint. You keep writing in your Astro
+project; WebpageX keeps the drafts, revisions, publishing policy and approvals.
+
+This is the first slice of the Astro Builder (ADR-0059). It pushes and
+publishes. Reading Posts back (`pull`) and an Astro content loader come next.
+
+## Setup
+
+Create an Agent Application Password for the Site in WebpageX, with the
+authoring Tools allowed, and put a config file at the root of the Astro
+project:
+
+```json
+{
+  "endpoint": "https://your-site.example/mcp",
+  "siteId": "019b...",
+  "locale": "en",
+  "contentDir": "src/content/posts"
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `endpoint` | the Site's MCP URL. It must be https; plain http is accepted only for localhost. |
+| `siteId` | the Site's id. The Application Password is bound to this Site. |
+| `locale` | default locale for entries that do not set one. |
+| `contentDir` | the collection's folder, inside the project. Default `src/content/posts`. |
+| `postType` | default post type: `article` (default), `page` or `short-post`. |
+| `categoryIds`, `tagIds` | default category and tag ids for articles. |
+
+Give the password in `WPX_AGENT_APPLICATION_PASSWORD`, or in a file named
+with `--password-file` that only you can read (`chmod 600`). It is never
+printed or written anywhere.
+
+## Entries
+
+Every `.md` file under `contentDir` is an entry; names starting with `_` or
+`.` are skipped. Frontmatter:
+
+```markdown
+---
+title: Hello, world
+generation: human
+description: A one-line summary
+slug: hello-world
+draft: false
+---
+The body, in Markdown.
+```
+
+- `title` and `generation` are required. `generation` says how the text was
+  written: `human`, `ai_assisted`, `ai_generated` or `unknown`. WebpageX
+  records it with every revision, so the builder will not guess it.
+- `slug` defaults to the file's path, such as `blog/first.md` to `blog-first`.
+- `excerpt` (or Astro's usual `description`), `locale`, `postType`,
+  `categoryIds`, `tagIds` and `draft` are optional.
+- Any other key, such as `pubDate` or `heroImage`, is not sent, and `check`
+  lists it.
+
+The body may use paragraphs, `##` to `######` headings, lists (nested by
+indentation), quotes with an optional `-- citation` line, fenced code with a
+language, `---` separators, bold, italic, strikethrough, inline code, absolute
+http(s) links and hard line breaks. Anything else, such as images, HTML,
+tables, reference links or relative links, is refused with its line number
+instead of being dropped or changed. Images arrive in the next slice.
+
+A `short-post` holds up to 8 paragraphs and has a shorter title and excerpt;
+pages and short posts have no categories or tags.
+
+## Commands
+
+The package is not on npm yet. From a checkout of this repository, run
+`node packages/astro-builder/bin/wpx-astro.mjs` in your Astro project, or link
+it with `npm link` to get the `wpx-astro` command.
+
+```sh
+wpx-astro check            # compile every entry; sends nothing
+wpx-astro push             # create or update one draft Post per entry
+wpx-astro publish a.md     # ask the Site to publish these entries
+wpx-astro publish --all    # ... or every entry not marked draft: true
+```
+
+`push` creates a draft for a new entry and saves a changed one as a new
+version. An entry whose content has not changed since the last push is not
+sent at all.
+
+`publish` sends the entry's current content and asks the Site to publish it.
+The Site's own policy decides: the answer is published, waiting for a
+person's approval in the Site, or denied with its reasons. The builder only
+reports that answer. It cannot approve anything.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | done |
+| 1 | a Post failed or publishing was denied; the rest of the run went on |
+| 2 | usage, config or content problem; nothing was sent |
+| 3 | the Application Password was not accepted, or the Site is not active |
+| 4 | the Site's quota is reached |
+| 5 | the Site is under a legal hold |
+| 6 | a Post was changed in the Site since the last push |
+
+## State
+
+The builder remembers which Post each entry became, and the version it last
+saw, in `.wpx-astro/state.json`. Commit it if more than one person or machine
+pushes the project; otherwise add it to `.gitignore`. Renaming an entry's file
+makes it a new Post.
+
+Before each call that changes the Site, the builder writes the call's
+idempotency key into the state. If the run stops before the Site answers,
+running the same command again sends the same key and the Site replays its
+answer, so no second Post is created. If you edit the entry in between, the
+builder cannot replay the old request; it says so and you should check the
+Site for a duplicate.
+
+When a Post was edited in the Site after your last push, the next push or
+publish of that entry stops with exit code 6 rather than overwrite the edit.
+Until `pull` exists, copy the Site's change into your Markdown, set that
+entry's `version` in the state to the version the Site shows, and push again.
+
+## Development
+
+```sh
+npm test
+```
+
+The tests run the CLI against an in-process fake of the Site's MCP endpoint
+(`test/fake-mcp-server.mjs`), written from the documented contract. The
+package has no dependencies.
+
+Licensed under the Apache License, Version 2.0. See `LICENSE`.
