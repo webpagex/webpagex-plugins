@@ -2,12 +2,14 @@
 // its path inside the content directory, with the Post it became, the version
 // the Site last reported and the digest of the content that version holds.
 // It lives in <project>/.wpx-astro/state.json and is written atomically after
-// every Tool call. Before a call that changes the Site, the call's random
-// idempotency key is written down as pending; if the run stops before the
-// answer arrives, the next run sends the same request with the same key, so
-// the Site replays its answer instead of creating a second Post.
+// every Tool call. Before a call that changes the Site, the whole request and
+// its random idempotency key are written down as pending. If the run stops
+// before the answer arrives, the next run first sends that same request again
+// with the same key, so the Site replays its answer instead of acting twice,
+// and only then sends anything new for the entry. A lock file keeps two runs
+// from writing the state at once.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import path from "node:path";
 
 export const STATE_FORMAT = "wpx-astro.state.v1";
@@ -70,7 +72,9 @@ export function loadState(projectDir, { origin, siteId }) {
   if (state.pending !== undefined) {
     if (typeof state.pending !== "object" || state.pending === null || Array.isArray(state.pending)) throw new StateError(`${file} has an invalid pending list`);
     for (const [name, entry] of Object.entries(state.pending)) {
-      if (!TOOLS.has(entry?.tool) || !KEY.test(entry.idempotencyKey ?? "") || !DIGEST.test(entry.request ?? "")) {
+      const args = entry?.args;
+      if (!TOOLS.has(entry?.tool) || !KEY.test(entry.idempotencyKey ?? "") || !DIGEST.test(entry.digest ?? "")
+        || typeof entry.postType !== "string" || args === null || typeof args !== "object" || Array.isArray(args) || args.siteId !== siteId) {
         throw new StateError(`${file} has an invalid pending entry for ${JSON.stringify(name)}`);
       }
       pending[name] = entry;
@@ -86,6 +90,38 @@ export function saveState(projectDir, state) {
   const temporary = `${file}.${process.pid}.tmp`;
   const document = { format: state.format, origin: state.origin, siteId: state.siteId, posts: sorted(state.posts) };
   if (Object.keys(state.pending).length > 0) document.pending = sorted(state.pending);
-  writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`);
+  const handle = openSync(temporary, "w", 0o600);
+  try {
+    writeSync(handle, `${JSON.stringify(document, null, 2)}\n`);
+    fsyncSync(handle);
+  } finally {
+    closeSync(handle);
+  }
   renameSync(temporary, file);
+  try {
+    const directory = openSync(path.dirname(file), "r");
+    try {
+      fsyncSync(directory);
+    } finally {
+      closeSync(directory);
+    }
+  } catch {
+    // Not every platform can sync a directory.
+  }
+}
+
+/** Takes the project's lock, or refuses if another run holds it. Returns the release function. */
+export function acquireLock(projectDir) {
+  const file = path.join(projectDir, ".wpx-astro", "lock");
+  mkdirSync(path.dirname(file), { recursive: true });
+  let handle;
+  try {
+    handle = openSync(file, "wx");
+  } catch (error) {
+    if (error.code === "EEXIST") throw new StateError(`another wpx-astro run is using this project; if none is, delete ${file}`);
+    throw new StateError(`cannot create ${file}: ${error.message}`);
+  }
+  writeSync(handle, `${process.pid}\n`);
+  closeSync(handle);
+  return () => rmSync(file, { force: true });
 }

@@ -61,10 +61,12 @@ The body, in Markdown.
   lists it.
 
 The body may use paragraphs, `##` to `######` headings, lists (nested by
-indentation), quotes with an optional `-- citation` line, fenced code with a
-language, `---` separators, bold, italic, strikethrough, inline code, absolute
-http(s) links and hard line breaks. Anything else, such as images, HTML,
-tables, reference links or relative links, is refused with its line number
+indentation, one paragraph per item), quotes with an optional `-- citation`
+line, fenced code with a language, `---` separators, bold, italic,
+strikethrough, inline code, absolute http(s) links with plain text, common
+HTML entities such as `&amp;`, and hard line breaks. Anything else, such as
+images, HTML, tables, reference links, relative links, links with a
+`#fragment`, or blocks inside list items, is refused with its line number
 instead of being dropped or changed. Images arrive in the next slice.
 
 A `short-post` holds up to 8 paragraphs and has a shorter title and excerpt;
@@ -79,7 +81,8 @@ it with `npm link` to get the `wpx-astro` command.
 ```sh
 wpx-astro check            # compile every entry; sends nothing
 wpx-astro push             # create or update one draft Post per entry
-wpx-astro publish a.md     # ask the Site to publish these entries
+wpx-astro publish a.md     # ask the Site to publish these entries (paths from
+                           # the content directory or the current directory)
 wpx-astro publish --all    # ... or every entry not marked draft: true
 ```
 
@@ -90,7 +93,8 @@ sent at all.
 `publish` sends the entry's current content and asks the Site to publish it.
 The Site's own policy decides: the answer is published, waiting for a
 person's approval in the Site, or denied with its reasons. The builder only
-reports that answer. It cannot approve anything.
+reports that answer. It cannot approve anything. An entry that is waiting for
+approval is not sent again until its content changes.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -109,17 +113,20 @@ saw, in `.wpx-astro/state.json`. Commit it if more than one person or machine
 pushes the project; otherwise add it to `.gitignore`. Renaming an entry's file
 makes it a new Post.
 
-Before each call that changes the Site, the builder writes the call's
-idempotency key into the state. If the run stops before the Site answers,
-running the same command again sends the same key and the Site replays its
-answer, so no second Post is created. If you edit the entry in between, the
-builder cannot replay the old request; it says so and you should check the
-Site for a duplicate.
+Before each call that changes the Site, the builder writes the whole request
+and its idempotency key into the state. If the run stops before the Site
+answers, the next run of `push` or `publish` first sends that same request
+again with the same key, so the Site replays its answer instead of acting
+twice, and only then sends anything new for the entry. This holds even if you
+edited the entry in between. Only one run at a time can use a project; a
+second one is refused while `.wpx-astro/lock` exists.
 
 When a Post was edited in the Site after your last push, the next push or
 publish of that entry stops with exit code 6 rather than overwrite the edit.
 Until `pull` exists, copy the Site's change into your Markdown, set that
 entry's `version` in the state to the version the Site shows, and push again.
+If a Post was deleted in the Site, remove its entry from the state to create it
+again.
 
 ## Development
 

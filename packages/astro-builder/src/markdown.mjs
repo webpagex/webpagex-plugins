@@ -9,10 +9,11 @@
 //   > quotes                   -> core/quote
 //   ``` fenced code            -> core/code
 //   --- / *** / ___            -> core/separator
-//   **bold** *italic* _italic_ ~~struck~~ `code` [text](https://...) and
-//   trailing-backslash or two-space hard breaks inside text.
+//   **bold** *italic* _italic_ ~~struck~~ `code` [plain text](https://...),
+//   common HTML entities, and trailing-backslash or two-space hard breaks.
 //
-// Images, HTML, tables, reference links and relative links are refused for now.
+// Images, HTML, tables, reference links, relative links, link fragments and
+// blocks nested in list items are refused for now.
 
 export class MarkdownError extends Error {
   constructor(line, message) {
@@ -27,26 +28,75 @@ const LIMITS = Object.freeze({ blocks: 256, inlineNodes: 128, listItems: 64, lis
 // ---------------------------------------------------------------------------
 // Frontmatter: a small YAML subset (scalars, quoted strings, flow lists).
 
-function parseScalar(raw, line) {
-  const value = raw.trim();
-  if (value === "") return "";
-  if (value.startsWith("[")) {
-    if (!value.endsWith("]")) throw new MarkdownError(line, "unterminated list in frontmatter");
-    const inner = value.slice(1, -1).trim();
-    return inner === "" ? [] : inner.split(",").map(item => parseScalar(item, line));
-  }
-  if ((value.startsWith('"') && value.endsWith('"') && value.length >= 2)) {
-    try {
-      return JSON.parse(value);
-    } catch {
-      throw new MarkdownError(line, "invalid double-quoted string in frontmatter");
+/** Index of the quote that closes the string opening at value[0], or -1. */
+function closingQuote(value) {
+  const quote = value[0];
+  for (let i = 1; i < value.length; i += 1) {
+    if (quote === '"' && value[i] === "\\") i += 1;
+    else if (value[i] === quote) {
+      if (quote === "'" && value[i + 1] === "'") i += 1;
+      else return i;
     }
   }
-  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) return value.slice(1, -1).replaceAll("''", "'");
-  if (value === "true") return true;
-  if (value === "false") return false;
-  if (/^-?\d+$/.test(value)) return Number(value);
-  return value;
+  return -1;
+}
+
+function afterValue(rest, line) {
+  const trimmed = rest.trim();
+  if (trimmed !== "" && !trimmed.startsWith("#")) throw new MarkdownError(line, `unexpected ${JSON.stringify(trimmed)} after a frontmatter value`);
+}
+
+function parseQuoted(value, line) {
+  const end = closingQuote(value);
+  if (end === -1) throw new MarkdownError(line, "unterminated quoted string in frontmatter");
+  afterValue(value.slice(end + 1), line);
+  if (value[0] === "'") return value.slice(1, end).replaceAll("''", "'");
+  try {
+    return JSON.parse(value.slice(0, end + 1));
+  } catch {
+    throw new MarkdownError(line, "invalid double-quoted string in frontmatter");
+  }
+}
+
+function parsePlain(value) {
+  const plain = value.replace(/(?:^|\s+)#.*$/, "").trim();
+  if (plain === "true") return true;
+  if (plain === "false") return false;
+  if (/^-?\d+$/.test(plain)) return Number(plain);
+  return plain;
+}
+
+function parseScalar(raw, line) {
+  const value = raw.trim();
+  if (value.startsWith('"') || value.startsWith("'")) return parseQuoted(value, line);
+  if (value.startsWith("[")) {
+    const items = [];
+    let i = 1;
+    let current = "";
+    for (;;) {
+      if (i >= value.length) throw new MarkdownError(line, "unterminated list in frontmatter");
+      const ch = value[i];
+      if (ch === '"' || ch === "'") {
+        const end = closingQuote(value.slice(i));
+        if (end === -1) throw new MarkdownError(line, "unterminated quoted string in frontmatter");
+        current += value.slice(i, i + end + 1);
+        i += end + 1;
+      } else if (ch === "," || ch === "]") {
+        const item = current.trim();
+        if (item !== "") items.push(item.startsWith('"') || item.startsWith("'") ? parseQuoted(item, line) : parsePlain(item));
+        else if (ch === "," || items.length > 0) throw new MarkdownError(line, "empty item in a frontmatter list");
+        current = "";
+        i += 1;
+        if (ch === "]") break;
+      } else {
+        current += ch;
+        i += 1;
+      }
+    }
+    afterValue(value.slice(i), line);
+    return items;
+  }
+  return parsePlain(value);
 }
 
 /** Splits `---` frontmatter from the body. Returns { data, body, bodyStartLine }. */
@@ -83,12 +133,40 @@ function normalizeHref(href, line) {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new MarkdownError(line, `link target ${JSON.stringify(href)} must be http(s)`);
   if (url.username || url.password) throw new MarkdownError(line, "link targets must not contain credentials");
-  url.hash = "";
+  if (url.hash !== "" || href.endsWith("#")) throw new MarkdownError(line, `link target ${JSON.stringify(href)} has a #fragment, which WebpageX links cannot hold`);
   const normalized = url.href;
   if (normalized.length > 2048 || !/^[\x21-\x7e]+$/.test(normalized) || !SAFE_URI.test(normalized)) {
     throw new MarkdownError(line, `link target ${JSON.stringify(href)} is not a public http(s) URL`);
   }
   return normalized;
+}
+
+const ENTITIES = Object.freeze({
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", ndash: "\u2013", mdash: "\u2014",
+  hellip: "\u2026", lsquo: "\u2018", rsquo: "\u2019", ldquo: "\u201c", rdquo: "\u201d", laquo: "\u00ab",
+  raquo: "\u00bb", copy: "\u00a9", reg: "\u00ae", trade: "\u2122", middot: "\u00b7", times: "\u00d7",
+  deg: "\u00b0", euro: "\u20ac", pound: "\u00a3", yen: "\u00a5", sect: "\u00a7", para: "\u00b6", shy: "\u00ad",
+});
+
+function decodeEntity(match, line) {
+  if (match[3] !== undefined) {
+    if (!Object.hasOwn(ENTITIES, match[3])) throw new MarkdownError(line, `the HTML entity &${match[3]}; is not supported; type the character itself`);
+    return ENTITIES[match[3]];
+  }
+  const code = match[1] !== undefined ? Number.parseInt(match[1], 10) : Number.parseInt(match[2], 16);
+  if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw new MarkdownError(line, `${match[0]} is not a character`);
+  return String.fromCodePoint(code);
+}
+
+/** A link's text: plain text only, since a link node carries no formatting. */
+function plainLabel(raw, line) {
+  const label = raw.replace(/\s*\n\s*/g, " ").trim();
+  if (label === "") throw new MarkdownError(line, "links need text");
+  const nodes = parseInline(label, line);
+  if (nodes.some(node => node.type !== "text" || node.bold || node.italic || node.strikethrough || node.code)) {
+    throw new MarkdownError(line, "link text must be plain; formatting and links inside it are not supported");
+  }
+  return nodes.map(node => node.value).join("");
 }
 
 const MARKS = [
@@ -140,10 +218,15 @@ export function parseInline(text, line) {
     const same = previous?.type === "text" && ["bold", "italic", "strikethrough", "code"].every(mark => Boolean(previous[mark]) === Boolean(marks[mark]));
     if (same && previous.value.length + value.length <= LIMITS.textValue) previous.value += value;
     else {
-      for (let start = 0; start < value.length; start += LIMITS.textValue) {
-        const node = { type: "text", value: value.slice(start, start + LIMITS.textValue) };
+      let start = 0;
+      while (start < value.length) {
+        // Cut at the limit, but never between the two halves of a surrogate pair.
+        let end = Math.min(start + LIMITS.textValue, value.length);
+        if (end < value.length && /[\uD800-\uDBFF]/.test(value[end - 1])) end -= 1;
+        const node = { type: "text", value: value.slice(start, end) };
         for (const mark of ["bold", "italic", "strikethrough", "code"]) if (marks[mark]) node[mark] = true;
         nodes.push(node);
+        start = end;
       }
     }
   };
@@ -173,6 +256,14 @@ export function parseInline(text, line) {
         i += 2;
         continue;
       }
+      if (source[i] === "&") {
+        const entity = /^&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/.exec(rest);
+        if (entity) {
+          buffer += decodeEntity(entity, line);
+          i += entity[0].length;
+          continue;
+        }
+      }
       if (rest.startsWith("![")) throw new MarkdownError(line, "images are not supported yet");
       if (source[i] === "<" && /^<\/?[A-Za-z!]/.test(rest)) throw new MarkdownError(line, "inline HTML is not supported");
       if (source[i] === "`") {
@@ -187,17 +278,27 @@ export function parseInline(text, line) {
         continue;
       }
       if (source[i] === "[") {
-        const link = /^\[([^\]\n]*(?:\n[^\]\n]*)*)\]\(([^()\s]+)(?:\s+"([^"]*)")?\)/.exec(rest);
-        if (!link) throw new MarkdownError(line, "only inline links of the form [text](https://...) are supported");
-        if (marks.code) throw new MarkdownError(line, "links inside code are not supported");
-        flush();
-        const label = link[1].replace(/\s*\n\s*/g, " ").trim();
-        if (label === "") throw new MarkdownError(line, "links need text");
-        const node = { type: "link", href: normalizeHref(link[2], line), text: label.slice(0, 2048) };
-        if (link[3]) node.title = link[3].slice(0, 300);
-        nodes.push(node);
-        i += link[0].length;
-        continue;
+        const bracket = /^\[([^\]]*)\]/.exec(rest);
+        const after = bracket === null ? "" : rest.slice(bracket[0].length);
+        if (bracket !== null && after.startsWith("(")) {
+          const link = /^\[([^\]]*)\]\(([^()\s]+)(?:\s+"([^"\n]*)")?\)/.exec(rest);
+          if (!link) throw new MarkdownError(line, "only inline links of the form [text](https://...) are supported");
+          if (Object.values(marks).some(Boolean)) throw new MarkdownError(line, "links inside bold, italic or struck-through text are not supported");
+          flush();
+          const label = plainLabel(link[1], line);
+          if (label.length > 2048) throw new MarkdownError(line, "link text is limited to 2048 characters");
+          const node = { type: "link", href: normalizeHref(link[2], line), text: label };
+          if (link[3] !== undefined) {
+            if (link[3].length < 1 || link[3].length > 300) throw new MarkdownError(line, "link titles must be 1 to 300 characters");
+            node.title = link[3];
+          }
+          nodes.push(node);
+          i += link[0].length;
+          continue;
+        }
+        if (bracket !== null && (after.startsWith("[") || /^\[\^/.test(rest))) {
+          throw new MarkdownError(line, "reference-style links and footnotes are not supported");
+        }
       }
       const mark = MARKS.find(([token]) => rest.startsWith(token));
       if (mark) {
@@ -236,6 +337,7 @@ export function parseInline(text, line) {
 const HEADING = /^(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
 const FENCE = /^(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*$/;
 const RULE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const TABLE_DELIMITER = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$/;
 const ITEM = /^( *)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
 
 function isBlank(text) {
@@ -256,12 +358,15 @@ function parseList(lines, index, firstLine) {
   while (i < lines.length) {
     const text = lines[i];
     if (isBlank(text)) {
-      // A blank line ends the list unless the next line continues it.
+      // A blank line ends the list unless the next line is another item.
       const next = lines[i + 1];
       const nextItem = next === undefined ? null : ITEM.exec(next);
-      if (nextItem && nextItem[1].length >= baseIndent && /\d/.test(nextItem[2]) === ordered) {
+      if (nextItem && (nextItem[1].length > baseIndent || (nextItem[1].length === baseIndent && /\d/.test(nextItem[2]) === ordered))) {
         i += 1;
         continue;
+      }
+      if (next !== undefined && /^\s+\S/.test(next)) {
+        throw new MarkdownError(firstLine + i + 1, "a list item holds one paragraph of text; a second paragraph or a block inside an item is not supported");
       }
       break;
     }
@@ -272,17 +377,13 @@ function parseList(lines, index, firstLine) {
       i += 1;
       continue;
     }
-    if (entries.length > 0 && /^\s+\S/.test(text) && !startsBlock(text.trimStart())) {
-      entries.at(-1).text += `\n${text.trim()}`;
-      i += 1;
-      continue;
+    if (startsBlock(text.trimStart())) {
+      if (/^\s/.test(text)) throw new MarkdownError(firstLine + i, "headings, code, quotes and other blocks inside a list item are not supported");
+      break;
     }
-    if (entries.length > 0 && !startsBlock(text)) {
-      entries.at(-1).text += `\n${text.trim()}`;
-      i += 1;
-      continue;
-    }
-    break;
+    // A continuation line of the last item's text.
+    entries.at(-1).text += `\n${text.trim()}`;
+    i += 1;
   }
 
   const build = (start, indent, depth) => {
@@ -292,6 +393,7 @@ function parseList(lines, index, firstLine) {
     while (k < entries.length && entries[k].indent >= indent) {
       const entry = entries[k];
       if (entry.indent > indent) throw new MarkdownError(entry.line, "a nested list item needs a parent item");
+      if (entry.ordered !== ordered) throw new MarkdownError(entry.line, "a nested list must be the same kind, numbered or bulleted, as the list it is in");
       const item = { content: parseInline(entry.text, entry.line) };
       k += 1;
       if (k < entries.length && entries[k].indent > indent) {
@@ -370,12 +472,13 @@ export function compileMarkdown(markdown, { firstLine = 1 } = {}) {
       i = next;
       continue;
     }
-    if (text.startsWith(">")) {
+    if (/^ {0,3}>/.test(text)) {
       const quoted = [];
-      while (i < lines.length && lines[i].startsWith(">")) {
-        quoted.push(lines[i].replace(/^> ?/, ""));
+      while (i < lines.length && /^ {0,3}>/.test(lines[i])) {
+        quoted.push(lines[i].replace(/^ {0,3}> ?/, ""));
         i += 1;
       }
+      if (i < lines.length && !isBlank(lines[i])) throw new MarkdownError(firstLine + i, "every line of a quote must start with >; leave a blank line after it");
       if (quoted.some(q => q.startsWith(">") || startsBlock(q))) throw new MarkdownError(line, "quotes may hold only text");
       const parts = quoted.join("\n").split(/\n\s*\n/);
       const block = { type: "core/quote", version: 1, content: parseInline(parts[0], line) };
@@ -384,9 +487,16 @@ export function compileMarkdown(markdown, { firstLine = 1 } = {}) {
       blocks.push(block);
       continue;
     }
+    if (/^ {1,3}\S/.test(text) && !ITEM.test(text) && startsBlock(text.trimStart())) {
+      throw new MarkdownError(line, "remove the spaces before this heading, fence, rule or table");
+    }
     const paragraph = [];
-    while (i < lines.length && !isBlank(lines[i]) && (paragraph.length === 0 || !startsBlock(lines[i]))) {
-      if (/^(=+|-+)\s*$/.test(lines[i]) && paragraph.length > 0) throw new MarkdownError(firstLine + i, "setext headings are not supported; use ##");
+    while (i < lines.length && !isBlank(lines[i])) {
+      if (paragraph.length > 0) {
+        if (/^ {0,3}(?:=+|-+)[ \t]*$/.test(lines[i])) throw new MarkdownError(firstLine + i, "a line of = or - under text is a setext heading, which is not supported; use ## for a heading, or leave a blank line before --- for a separator");
+        if (TABLE_DELIMITER.test(lines[i])) throw new MarkdownError(firstLine + i, "tables are not supported yet");
+        if (startsBlock(lines[i])) break;
+      }
       paragraph.push(lines[i]);
       i += 1;
     }

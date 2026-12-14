@@ -14,6 +14,11 @@ describe("frontmatter", () => {
     assert.equal(bodyStartLine, 9);
   });
 
+  test("drops trailing comments and keeps commas inside quoted list items", () => {
+    const { data } = splitFrontmatter("---\ntitle: \"Hi\" # note\ntags: [\"a, b\", c] # x\nslug: a#b\nn: 3 # count\n---\n");
+    assert.deepEqual(data, { title: "Hi", tags: ["a, b", "c"], slug: "a#b", n: 3 });
+  });
+
   test("handles CRLF and a byte order mark", () => {
     const { data, body } = splitFrontmatter("\uFEFF---\r\ntitle: A\r\n---\r\nBody\r\n");
     assert.deepEqual(data, { title: "A" });
@@ -29,6 +34,8 @@ describe("frontmatter", () => {
     ["a duplicate key", "---\ntitle: A\ntitle: B\n---\n", /line 3: frontmatter key title appears twice/],
     ["a nested map", "---\nseo:\n  title: A\n---\n", /line 3: frontmatter lines must be/],
     ["a bad quoted string", "---\ntitle: \"\\x\"\n---\n", /invalid double-quoted string/],
+    ["text after a quoted string", "---\ntitle: \"a\" b\n---\n", /unexpected "b" after a frontmatter value/],
+    ["an empty list item", "---\ntags: [a,,b]\n---\n", /empty item/],
   ]) {
     test(`refuses ${name}`, () => assert.throws(() => splitFrontmatter(source), expected));
   }
@@ -48,7 +55,10 @@ describe("inline", () => {
     ["escapes", "\\*not\\* \\[x\\]", [text("*not* [x]")]],
     ["underscores inside words", "snake_case_name", [text("snake_case_name")]],
     ["lone stars", "2 * 3 * 4", [text("2 * 3 * 4")]],
-    ["a link drops its fragment", "[go](https://example.com/a?b=1#top \"Title\")", [{ type: "link", href: "https://example.com/a?b=1", text: "go", title: "Title" }]],
+    ["a link with a title", "[go](https://example.com/a?b=1 \"Title\")", [{ type: "link", href: "https://example.com/a?b=1", text: "go", title: "Title" }]],
+    ["escapes in link text", "[a\\*b](https://example.com/)", [{ type: "link", href: "https://example.com/", text: "a*b" }]],
+    ["brackets that are not links", "arr[0] and [sic] (later)", [text("arr[0] and [sic] (later)")]],
+    ["entities", "&amp; &mdash; &#169; &#x1F600;", [text("& \u2014 \u00a9 \u{1F600}")]],
     ["a bare host gets a path", "[go](https://Example.COM)", [{ type: "link", href: "https://example.com/", text: "go" }]],
     ["soft breaks become spaces", "one\ntwo", [text("one two")]],
     ["hard breaks", "one\\\ntwo  \nthree", [text("one"), { type: "hard-break" }, text("two"), { type: "hard-break" }, text("three")]],
@@ -62,10 +72,28 @@ describe("inline", () => {
     assert.deepEqual(nodes.map(node => node.value.length), [4096, 904]);
   });
 
+  test("a split never falls inside a surrogate pair", () => {
+    const nodes = parseInline(`${"a".repeat(4095)}\u{1F600}b`, 1);
+    assert.deepEqual(nodes.map(node => node.value.length), [4095, 3]);
+    assert.ok(nodes.every(node => node.value.isWellFormed()));
+  });
+
+  test("hard breaks at the edges are dropped", () => {
+    assert.deepEqual(parseInline("a\\\n", 1), [text("a")]);
+  });
+
   for (const [name, source, expected] of [
     ["an image", "![a](https://e.example/a.png)", /images are not supported yet/],
     ["inline HTML", "a <b>c</b>", /inline HTML/],
-    ["a reference link", "[a][b]", /only inline links/],
+    ["a reference link", "[a][b]", /reference-style links and footnotes/],
+    ["a footnote", "see[^1]", /reference-style links and footnotes/],
+    ["a link fragment", "[a](https://example.com/x#part)", /#fragment/],
+    ["formatting in link text", "[**a**](https://example.com/)", /link text must be plain/],
+    ["a link inside bold", "**[a](https://example.com/)**", /links inside bold/],
+    ["long link text", `[${"x".repeat(2049)}](https://example.com/)`, /link text is limited to 2048/],
+    ["a long link title", `[a](https://example.com/ "${"t".repeat(301)}")`, /link titles must be 1 to 300/],
+    ["an unknown entity", "&bogus;", /&bogus; is not supported/],
+    ["a non-character entity", "&#xD800;", /is not a character/],
     ["a relative link", "[a](/x)", /absolute http\(s\) URL/],
     ["a mailto link", "[a](mailto:x@example.com)", /must be http\(s\)/],
     ["credentials in a link", "[a](https://u:p@example.com/)", /credentials/],
@@ -123,7 +151,16 @@ describe("blocks", () => {
     ["a reference definition", "[a]: https://example.com/", /reference-style/],
     ["indented code", "    code", /indented code/],
     ["an unclosed fence", "```\ncode", /unclosed code fence/],
-    ["a setext heading", "Title\n=====", /setext headings/],
+    ["a setext heading", "Title\n=====", /setext heading/],
+    ["a setext h2", "Title\n---", /setext heading/],
+    ["a table without outer pipes", "a | b\n--|--", /tables are not supported yet/],
+    ["a lazy quote line", "> a\nlazy", /every line of a quote must start with >/],
+    ["a second paragraph in a list item", "- a\n\n  more", /holds one paragraph of text/],
+    ["a fence inside a list item", "- a\n  ```\n  x\n  ```", /blocks inside a list item/],
+    ["a quote inside a list item", "- a\n  > q", /blocks inside a list item/],
+    ["a heading inside a list item", "- a\n  ## h", /blocks inside a list item/],
+    ["a numbered list inside a bulleted one", "- a\n  1. b", /same kind/],
+    ["an indented heading", "  ## h", /remove the spaces/],
     ["a nested quote", "> > deep", /quotes may hold only text/],
     ["a quote with a list", "> - item", /quotes may hold only text/],
     ["a quote with two paragraphs", "> a\n>\n> b", /one paragraph and an optional/],
@@ -158,6 +195,10 @@ describe("post", () => {
     assert.deepEqual(post.tagIds, ["019b0000-0000-7000-8000-000000000d01"]);
     assert.deepEqual(post.ignored, ["pubDate"]);
     assert.equal(post.draft, false);
+  });
+
+  test("the title is trimmed", () => {
+    assert.equal(buildPost("a.md", source.replace("title: Hello", "title: '  Hello  '"), { locale: "en" }).content.title, "Hello");
   });
 
   test("the digest follows the content and nothing else", () => {

@@ -22,6 +22,20 @@ export class McpError extends Error {
   }
 }
 
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+async function readLimited(response) {
+  const chunks = [];
+  let size = 0;
+  if (response.body === null) return "";
+  for await (const chunk of response.body) {
+    size += chunk.byteLength;
+    if (size > MAX_RESPONSE_BYTES) throw new McpError("protocol", "response_too_large", "the Site's answer is larger than 8 MiB");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 /** True when `value` has the shape of an Application Password presentation. */
 export function isPresentation(value) {
   return typeof value === "string" && PRESENTATION.test(value);
@@ -76,7 +90,13 @@ export function createMcpClient({ endpoint, presentation, fetch: fetchImpl = glo
     } catch (error) {
       throw new McpError("transport", "network_error", `could not reach ${url.origin}: ${error.message}`);
     }
-    const text = await response.text();
+    let text;
+    try {
+      text = await readLimited(response);
+    } catch (error) {
+      if (error instanceof McpError) throw error;
+      throw new McpError("transport", "network_error", `the answer from ${url.origin} was cut off: ${error.message}`);
+    }
     let payload = null;
     try {
       payload = text === "" ? null : JSON.parse(text);
@@ -97,17 +117,6 @@ export function createMcpClient({ endpoint, presentation, fetch: fetchImpl = glo
   }
 
   return {
-    discover: () => request("server/discover"),
-    listTools: async () => {
-      const tools = [];
-      let cursor;
-      do {
-        const page = await request("tools/list", cursor === undefined ? {} : { cursor });
-        tools.push(...(page.tools ?? []));
-        cursor = page.nextCursor;
-      } while (typeof cursor === "string" && cursor !== "");
-      return tools;
-    },
     /**
      * Calls a Tool and returns its structured result: an object whose
      * `resultType` is completed, conflict, denied or failed. Admission errors,
@@ -127,7 +136,14 @@ export function createMcpClient({ endpoint, presentation, fetch: fetchImpl = glo
           retryDisposition: detail.retryDisposition ?? null,
         });
       }
-      const value = result?.structuredContent ?? (text === undefined ? undefined : JSON.parse(text));
+      let value = result?.structuredContent;
+      if (value === undefined && text !== undefined) {
+        try {
+          value = JSON.parse(text);
+        } catch {
+          value = undefined;
+        }
+      }
       if (value === null || typeof value !== "object" || typeof value.resultType !== "string") {
         throw new McpError("protocol", "unexpected_response", `${name} returned no structured result`);
       }

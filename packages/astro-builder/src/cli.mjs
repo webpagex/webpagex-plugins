@@ -10,11 +10,11 @@
 // requires-approval or deny; this tool reports the answer and never approves.
 
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { createMcpClient, McpError } from "./mcp-client.mjs";
-import { buildPost, digestOf, PostError } from "./post.mjs";
-import { loadState, saveState, StateError } from "./state.mjs";
+import { buildPost, PostError } from "./post.mjs";
+import { acquireLock, loadState, saveState, StateError } from "./state.mjs";
 
 export const EXIT = Object.freeze({ ok: 0, failed: 1, usage: 2, auth: 3, quota: 4, legalHold: 5, conflict: 6 });
 
@@ -99,7 +99,7 @@ function loadConfig(cwd, configOption) {
 }
 
 /** Lists the collection's Markdown entries, refusing links and unsupported formats. */
-function listEntries(contentDir) {
+function listEntries(contentDir, projectDir) {
   const entries = [];
   const problems = [];
   let realRoot;
@@ -108,6 +108,7 @@ function listEntries(contentDir) {
   } catch {
     throw new UsageError(`content directory ${contentDir} does not exist`);
   }
+  if (!inside(realpathSync(projectDir), realRoot)) throw new UsageError("contentDir must be inside the project, also after following links");
   const walk = relative => {
     const absolute = path.join(realRoot, relative);
     for (const dirent of readdirSync(absolute, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
@@ -125,7 +126,7 @@ function listEntries(contentDir) {
 }
 
 function compileAll(config, out) {
-  const { root, entries, problems } = listEntries(config.contentDir);
+  const { root, entries, problems } = listEntries(config.contentDir, config.projectDir);
   const posts = [];
   for (const name of entries) {
     try {
@@ -151,11 +152,12 @@ function readPassword(options, env, cwd) {
     const file = path.resolve(cwd, options.passwordFile);
     let stat;
     try {
-      stat = lstatSync(file);
+      stat = statSync(file);
     } catch {
       throw new UsageError(`cannot read the password file ${file}`);
     }
-    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) throw new UsageError(`${file} is readable by other users; chmod 600 it`);
+    if (!stat.isFile()) throw new UsageError(`${file} is not a file`);
+    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) throw new UsageError(`${file} can be read by other users; chmod 600 it`);
     return readFileSync(file, "utf8").replace(/\r?\n$/, "");
   }
   const value = env[PASSWORD_ENV];
@@ -163,29 +165,33 @@ function readPassword(options, env, cwd) {
   return value;
 }
 
-/** Maps a Tool's error code to an exit code; null means "this Post only". */
-function stopCodeFor(error) {
-  if (error.code === "site_quota_exceeded") return EXIT.quota;
-  if (error.code === "legal_hold_active") return EXIT.legalHold;
-  return null;
+/** Server text made safe to print: no control or bidi characters, bounded length. */
+function clean(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]/g, "?").slice(0, 300);
 }
 
 function describeError(error) {
   const hint = error.retryDisposition === "retry_same_input" || error.code === "outcome_unconfirmed"
     ? " (running the same command again is safe)"
     : "";
-  return `${error.code}: ${error.message}${hint}`;
+  return `${clean(error.code)}: ${clean(error.message)}${hint}`;
+}
+
+const UNKNOWN_OUTCOME = "the outcome is unknown, and running the same command again is safe";
+
+/** Checks the parts of a completed answer the state will keep. */
+function answerProblem(tool, result) {
+  const versionOk = value => Number.isInteger(value) && value >= 1;
+  if (tool === "core__create_post") return UUIDV7.test(result.postId ?? "") && versionOk(result.version) ? null : "create";
+  if (tool === "core__save_post") return versionOk(result.post?.version) ? null : "save";
+  const outcome = result.result;
+  return UUIDV7.test(outcome?.postId ?? "") && versionOk(outcome?.version) && typeof outcome?.publication?.disposition === "string" ? null : "publish";
 }
 
 async function runRemote(command, options, config, posts, io) {
   const password = readPassword(options, io.env, io.cwd);
   const client = createMcpClient({ endpoint: config.endpoint, presentation: password, fetch: io.fetch });
   const origin = new URL(config.endpoint).origin;
-  const state = loadState(config.projectDir, { origin, siteId: config.siteId });
-  let exitCode = EXIT.ok;
-  const worsen = code => {
-    if (exitCode === EXIT.ok || (code !== EXIT.failed && exitCode === EXIT.failed)) exitCode = code;
-  };
 
   let selected = posts;
   if (command === "publish") {
@@ -194,7 +200,10 @@ async function runRemote(command, options, config, posts, io) {
       const byName = new Map(posts.map(post => [post.file, post]));
       selected = [];
       for (const name of options.files) {
-        const post = byName.get(name.split(path.sep).join("/"));
+        // Accept a path from the current directory or one inside the content directory.
+        const fromCwd = path.relative(config.contentDir, path.resolve(io.cwd, name));
+        const key = byName.has(fromCwd.split(path.sep).join("/")) ? fromCwd.split(path.sep).join("/") : name.split(path.sep).join("/");
+        const post = byName.get(key);
         if (!post) throw new UsageError(`${name} is not an entry of the content directory`);
         if (post.draft) throw new UsageError(`${name} is marked draft: true`);
         selected.push(post);
@@ -202,108 +211,151 @@ async function runRemote(command, options, config, posts, io) {
     }
   }
 
-  for (const post of selected) {
-    const record = state.posts[post.file];
-    const common = { siteId: config.siteId, locale: post.locale, slug: post.slug, body: post.content, categoryIds: post.categoryIds, tagIds: post.tagIds };
-    let tool;
-    let args;
-    if (command === "push") {
-      if (record && record.digest === post.digest) {
-        io.out(`unchanged ${post.file}`);
-        continue;
-      }
-      if (record) {
-        tool = "core__save_post";
-        args = { ...common, postId: record.postId, expectedVersion: record.version };
-      } else {
-        tool = "core__create_post";
-        args = { ...common, postType: post.postType };
-      }
-    } else {
-      if (record?.published?.digest === post.digest && record.published.disposition === "allow") {
-        io.out(`already published ${post.file}`);
-        continue;
-      }
-      args = record
-        ? { ...common, postId: record.postId, expectedVersion: record.version }
-        : { ...common, postType: post.postType };
-      tool = "core__publish_post";
+  const release = acquireLock(config.projectDir);
+  try {
+    const state = loadState(config.projectDir, { origin, siteId: config.siteId });
+    io.out(`Site ${config.siteId} at ${origin}`);
+    for (const name of Object.keys(state.pending)) {
+      if (!posts.some(post => post.file === name)) io.err(`note: ${name}: a request for this entry never got an answer; restore the file and run push to settle it`);
     }
-
-    // Reuse the key of an unanswered identical request, so the Site replays it.
-    const request = digestOf({ tool, args });
-    const earlier = state.pending[post.file];
-    const reuse = earlier !== undefined && earlier.tool === tool && earlier.request === request;
-    if (earlier !== undefined && !reuse) {
-      io.err(`note: ${post.file}: an earlier ${earlier.tool} for this entry never got an answer and the entry has changed since; check the Site for a duplicate Post`);
-    }
-    const idempotencyKey = reuse ? earlier.idempotencyKey : `wpx-astro.${randomUUID()}`;
-    state.pending[post.file] = { tool, idempotencyKey, request };
-    saveState(config.projectDir, state);
-    const settle = () => {
-      delete state.pending[post.file];
-      saveState(config.projectDir, state);
+    let exitCode = EXIT.ok;
+    const worsen = code => {
+      if (exitCode === EXIT.ok || (code !== EXIT.failed && exitCode === EXIT.failed)) exitCode = code;
     };
 
-    let result;
-    try {
-      result = await client.callTool(tool, { ...args, idempotencyKey });
-    } catch (error) {
-      if (!(error instanceof McpError)) throw error;
-      if (error.kind === "auth" || error.kind === "site" || error.code === "authorization_failed") {
-        settle();
-        io.err(`${post.file}: ${error.message}`);
-        return EXIT.auth;
+    /**
+     * Sends one request and records its answer. Returns { stop } to end the
+     * run, { ok: false } when this entry failed, or { ok: true }.
+     */
+    const send = async (file, request) => {
+      const { tool, args, idempotencyKey, digest, postType } = request;
+      const settle = () => {
+        delete state.pending[file];
+        saveState(config.projectDir, state);
+      };
+      let result;
+      try {
+        result = await client.callTool(tool, { ...args, idempotencyKey });
+      } catch (error) {
+        if (!(error instanceof McpError)) throw error;
+        if (error.kind === "auth" || error.kind === "site" || ["authorization_failed", "site_unavailable"].includes(error.code)) {
+          settle();
+          io.err(`${file}: ${clean(error.message)}`);
+          return { stop: EXIT.auth };
+        }
+        if (error.code === "tool_not_found") {
+          settle();
+          io.err(`${file}: the Site does not offer ${tool} to this Application Password; check siteId and the Tools the password allows`);
+          return { stop: EXIT.auth };
+        }
+        if (error.kind === "admission" && ["invalid_input", "idempotency_conflict"].includes(error.code)) {
+          settle();
+          io.err(`${file}: refused: ${describeError(error)}`);
+          worsen(EXIT.failed);
+          return { ok: false };
+        }
+        // Anything else leaves the outcome unknown: keep the request for the next run.
+        io.err(`${file}: ${error.kind === "admission" ? describeError(error) : `${clean(error.message)}; ${UNKNOWN_OUTCOME}`}`);
+        return { stop: EXIT.failed };
       }
-      if (error.kind === "admission" && (error.code === "invalid_input" || error.code === "not_found")) {
+
+      if (result.resultType !== "completed") {
+        const error = result.error ?? { code: "unknown", message: "no detail given" };
         settle();
-        io.err(`${post.file}: refused: ${describeError(error)}`);
+        io.err(`${file}: ${clean(result.resultType)}: ${describeError(error)}`);
+        if (error.code === "site_quota_exceeded") return { stop: EXIT.quota };
+        if (error.code === "legal_hold_active") return { stop: EXIT.legalHold };
+        if (result.resultType === "conflict") {
+          io.err(`${file}: the Post was changed in the Site since the last push; pull is not available yet, so bring that change into the file and set the entry's version in .wpx-astro/state.json`);
+          worsen(EXIT.conflict);
+        } else {
+          if (error.code === "post_not_found") io.err(`${file}: the Post is gone from the Site; remove "${file}" from .wpx-astro/state.json to create it again`);
+          worsen(EXIT.failed);
+        }
+        return { ok: false };
+      }
+      if (answerProblem(tool, result) !== null) {
+        io.err(`${file}: the Site's answer to ${tool} is missing its Post id or version; ${UNKNOWN_OUTCOME}`);
+        return { stop: EXIT.failed };
+      }
+
+      delete state.pending[file];
+      const record = state.posts[file];
+      if (tool === "core__create_post") {
+        state.posts[file] = { postId: result.postId, version: result.version, digest, postType };
+        io.out(`created ${file} -> ${result.postId}`);
+      } else if (tool === "core__save_post") {
+        state.posts[file] = { ...record, version: result.post.version, digest, postType };
+        io.out(`${result.post.disposition === "unchanged" ? "unchanged in the Site" : "updated"} ${file} -> version ${result.post.version}`);
+      } else {
+        const outcome = result.result;
+        const publication = outcome.publication;
+        const published = { digest, disposition: clean(publication.disposition) };
+        if (UUIDV7.test(publication.approvalRequestId ?? "")) published.approvalRequestId = publication.approvalRequestId;
+        if (UUIDV7.test(publication.intendedPublicationId ?? "")) published.publicationId = publication.intendedPublicationId;
+        state.posts[file] = { ...(record ?? {}), postId: outcome.postId, version: outcome.version, digest, postType, published };
+        if (publication.disposition === "allow") io.out(`publishing ${file} -> ${clean(outcome.slug)}`);
+        else if (publication.disposition === "requires-approval") io.out(`waiting for approval ${file}: a person must approve it in the Site`);
+        else {
+          const reasons = Array.isArray(publication.reasonCodes) && publication.reasonCodes.length > 0 ? publication.reasonCodes.map(clean).join(", ") : "no reason given";
+          io.err(`${file}: publishing was denied by the Site's policy: ${reasons}`);
+          worsen(EXIT.failed);
+        }
+      }
+      saveState(config.projectDir, state);
+      return { ok: true };
+    };
+
+    for (const post of selected) {
+      // An earlier request for this entry never got an answer: send it again,
+      // unchanged and with its key, so the Site replays it rather than acting twice.
+      const unanswered = state.pending[post.file];
+      if (unanswered !== undefined) {
+        io.out(`resending the unanswered ${unanswered.tool} for ${post.file}`);
+        const outcome = await send(post.file, unanswered);
+        if (outcome.stop !== undefined) return outcome.stop;
+        if (!outcome.ok) continue;
+      }
+
+      const record = state.posts[post.file];
+      if (record?.postType !== undefined && record.postType !== post.postType) {
+        io.err(`${post.file}: its postType changed from ${record.postType} to ${post.postType}, which an existing Post cannot do`);
         worsen(EXIT.failed);
         continue;
       }
-      // Anything else leaves the outcome unknown: keep the key for the next run.
-      io.err(`${post.file}: ${error.kind === "admission" ? describeError(error) : `${error.message}; the outcome is unknown, and running the same command again is safe`}`);
-      return EXIT.failed;
-    }
-    delete state.pending[post.file];
-
-    if (result.resultType !== "completed") {
-      const error = result.error ?? { code: "unknown", message: "no detail given" };
-      const stop = stopCodeFor(error);
-      io.err(`${post.file}: ${result.resultType}: ${describeError(error)}`);
-      saveState(config.projectDir, state);
-      if (stop !== null) return stop;
-      if (result.resultType === "conflict") {
-        io.err(`${post.file}: the Post was changed on the Site since the last push; pull is not available yet, so reconcile it in the Site`);
-        worsen(EXIT.conflict);
-      } else worsen(EXIT.failed);
-      continue;
-    }
-
-    if (tool === "core__create_post") {
-      state.posts[post.file] = { postId: result.postId, version: result.version, digest: post.digest };
-      io.out(`created ${post.file} -> ${result.postId}`);
-    } else if (tool === "core__save_post") {
-      state.posts[post.file] = { ...record, version: result.post.version, digest: post.digest };
-      io.out(`${result.post.disposition === "unchanged" ? "unchanged on the Site" : "updated"} ${post.file} -> version ${result.post.version}`);
-    } else {
-      const outcome = result.result;
-      const publication = outcome.publication ?? {};
-      const published = { digest: post.digest, disposition: publication.disposition };
-      if (publication.approvalRequestId) published.approvalRequestId = publication.approvalRequestId;
-      if (publication.intendedPublicationId) published.publicationId = publication.intendedPublicationId;
-      state.posts[post.file] = { ...(record ?? {}), postId: outcome.postId, version: outcome.version, digest: post.digest, published };
-      if (publication.disposition === "allow") io.out(`publishing ${post.file} -> ${outcome.slug}`);
-      else if (publication.disposition === "requires-approval") io.out(`waiting for approval ${post.file}: a person must approve it in the Site`);
-      else {
-        const reasons = Array.isArray(publication.reasonCodes) && publication.reasonCodes.length > 0 ? publication.reasonCodes.join(", ") : "no reason given";
-        io.err(`${post.file}: publishing was denied by the Site's policy: ${reasons}`);
-        worsen(EXIT.failed);
+      const common = { siteId: config.siteId, locale: post.locale, slug: post.slug, body: post.content, categoryIds: post.categoryIds, tagIds: post.tagIds };
+      let tool;
+      let args;
+      if (command === "push") {
+        if (record && record.digest === post.digest) {
+          io.out(`unchanged ${post.file}`);
+          continue;
+        }
+        tool = record ? "core__save_post" : "core__create_post";
+        args = record ? { ...common, postId: record.postId, expectedVersion: record.version } : { ...common, postType: post.postType };
+      } else {
+        const published = record?.published;
+        if (published?.digest === post.digest && published.disposition === "allow") {
+          io.out(`already published ${post.file}`);
+          continue;
+        }
+        if (published?.digest === post.digest && published.disposition === "requires-approval") {
+          io.out(`still waiting for approval ${post.file}`);
+          continue;
+        }
+        tool = "core__publish_post";
+        args = record ? { ...common, postId: record.postId, expectedVersion: record.version } : { ...common, postType: post.postType };
       }
+      const request = { tool, args, idempotencyKey: `wpx-astro.${randomUUID()}`, digest: post.digest, postType: post.postType };
+      state.pending[post.file] = request;
+      saveState(config.projectDir, state);
+      const outcome = await send(post.file, request);
+      if (outcome.stop !== undefined) return outcome.stop;
     }
-    saveState(config.projectDir, state);
+    return exitCode;
+  } finally {
+    release();
   }
-  return exitCode;
 }
 
 /**

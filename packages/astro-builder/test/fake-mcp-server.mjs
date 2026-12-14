@@ -41,13 +41,14 @@ export async function startFakeSite(hooks = {}) {
   const handleTool = (name, args) => {
     const injected = hooks.beforeTool?.(name, args, { posts });
     if (injected !== undefined) return injected;
-    if (args.siteId !== SITE_ID) return toolResult({ resultType: "denied", correlationId: uuid(), error: { code: "site_mismatch", message: "wrong Site", retryDisposition: "do_not_retry" } }, true);
+    // Core hides a Tool from a credential bound to another Site.
+    if (args.siteId !== SITE_ID) return admissionError("tool_not_found", "Tool not found.");
     if (typeof args.idempotencyKey !== "string" || !/^[A-Za-z0-9._~-]{16,128}$/.test(args.idempotencyKey)) return admissionError("invalid_input", "bad idempotencyKey");
     const replayKey = `${name} ${args.idempotencyKey}`;
     const fingerprint = digest(args);
     const replay = replays.get(replayKey);
     if (replay) {
-      if (replay.fingerprint !== fingerprint) return toolResult({ resultType: "conflict", correlationId: uuid(), error: { code: "idempotency_key_reused", message: "key reused with other input", retryDisposition: "do_not_retry" } }, true);
+      if (replay.fingerprint !== fingerprint) return admissionError("idempotency_conflict", "A different operation was already executed with this idempotency key.");
       return replay.result;
     }
     let result;
@@ -57,7 +58,7 @@ export async function startFakeSite(hooks = {}) {
       result = toolResult({ resultType: "completed", correlationId: uuid(), postId, version: 1, links: [{ uri: `webpagex://posts/${postId}` }] });
     } else if (name === "core__save_post" || (name === "core__publish_post" && args.postId)) {
       const post = posts.get(args.postId);
-      if (!post) return admissionError("not_found", "Post not found.");
+      if (!post) return toolResult({ resultType: "failed", correlationId: uuid(), error: { code: "post_not_found", message: "The Post was not found.", retryDisposition: "do_not_retry" } }, true);
       if (post.version !== args.expectedVersion) {
         return toolResult({ resultType: "conflict", correlationId: uuid(), error: { code: "version_conflict", message: "the Post has a newer version", retryDisposition: "retry_after_refresh" } }, true);
       }
@@ -107,8 +108,8 @@ export async function startFakeSite(hooks = {}) {
     request.setEncoding("utf8");
     request.on("data", chunk => { raw += chunk; });
     request.on("end", () => {
-      const reply = (status, body) => {
-        response.writeHead(status, { "content-type": "application/json" });
+      const reply = (status, body, headers = {}) => {
+        response.writeHead(status, { "content-type": "application/json", ...headers });
         response.end(JSON.stringify(body));
       };
       const reject = (code, message) => {
@@ -132,7 +133,7 @@ export async function startFakeSite(hooks = {}) {
       if (request.headers["mcp-method"] !== message.method) return reject(-32020, "Mcp-Method");
       if (message.method === "tools/call" && request.headers["mcp-name"] !== message.params.name) return reject(-32020, "Mcp-Name");
       const http = hooks.beforeHttp?.(message);
-      if (http !== undefined) return reply(http.status, http.body);
+      if (http !== undefined) return reply(http.status, http.body, http.headers);
       if (message.method === "server/discover") return reply(200, { jsonrpc: "2.0", id: message.id, result: { serverInfo: { name: "fake-webpagex" } } });
       if (message.method !== "tools/call") return reply(200, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "method not found" } });
       const { name, arguments: args } = message.params;
