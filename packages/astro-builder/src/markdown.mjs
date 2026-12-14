@@ -206,19 +206,23 @@ function closesAt(at, run, token) {
  * (or the last of `***`), `**` on a double (or the last two of `***`).
  * Backslash escapes and code spans are skipped.
  *
- * `memo` keeps each walk linear on text full of delimiters that never close.
- * Between `from` and the next backslash or backtick there are only plain
- * characters and delimiter runs, so a scan that failed from `from` fails from
- * any later start in that stretch too, except through the run the later start
- * opens in; and from a backslash or backtick on, a scan always reads the text
- * the same way, so its answer is kept by that position.
+ * `memo` keeps each walk linear on text full of delimiters, whether they never
+ * close or close only where the caller cannot use the close. Between `from`
+ * and the next backslash or backtick there are only plain characters and
+ * delimiter runs, so a scan from any later start before the run where the scan
+ * from `from` stopped finds the same answer, except through the run the later
+ * start opens in; and from a backslash or backtick on, a scan always reads the
+ * text the same way, so its answer is kept by that position.
  */
 function findClose(source, from, token, memo) {
   const ch = token[0];
-  const failed = memo.failedStretch.get(token);
-  if (failed && from >= failed.from && from < failed.to) {
-    if (source[from] === ch) return closesAt(from, runLength(source, from, ch), token);
-    return -1;
+  const known = memo.stretch.get(token);
+  if (known && from >= known.from && from < known.to) {
+    if (source[from] === ch) {
+      const close = closesAt(from, runLength(source, from, ch), token);
+      if (close !== -1) return close;
+    }
+    return known.answer;
   }
   let j = from;
   // Plain stretch up to the first backslash or backtick.
@@ -229,11 +233,14 @@ function findClose(source, from, token, memo) {
     }
     const run = runLength(source, j, ch);
     const close = closesAt(j, run, token);
-    if (close !== -1) return close;
+    if (close !== -1) {
+      memo.stretch.set(token, { from, to: j, answer: close });
+      return close;
+    }
     j += run;
   }
   const answer = scanFrom(source, j, token, memo);
-  if (answer === -1) memo.failedStretch.set(token, { from, to: j });
+  memo.stretch.set(token, { from, to: j, answer });
   return answer;
 }
 
@@ -306,7 +313,7 @@ export function parseInline(text, line) {
   if (text.length > LIMITS.inlineChars) throw new MarkdownError(line, `one block's text is limited to ${LIMITS.inlineChars} characters`);
 
   const walk = (source, marks) => {
-    const memo = { failedStretch: new Map(), fromSpecial: new Map() };
+    const memo = { stretch: new Map(), fromSpecial: new Map() };
     let buffer = "";
     let i = 0;
     const flush = () => {
@@ -381,12 +388,14 @@ export function parseInline(text, line) {
       const mark = MARKS.find(([token]) => rest.startsWith(token));
       if (mark) {
         const [token, name] = mark;
-        const close = findClose(source, i + token.length, token, memo);
-        const inner = close === -1 ? "" : source.slice(i + token.length, close);
+        const start = i + token.length;
+        const close = findClose(source, start, token, memo);
         const wordInside = token.startsWith("_") && /\w/.test(source[i - 1] ?? "");
-        if (close !== -1 && inner.trim() !== "" && !/^\s/.test(inner) && !/\s$/.test(inner) && !wordInside) {
+        // The text inside must not start or end with white space. Only its two
+        // ends are looked at, so a close that is refused costs nothing more.
+        if (close > start && !/\s/.test(source[start]) && !/\s/.test(source[close - 1]) && !wordInside) {
           flush();
-          walk(inner, { ...marks, [name]: true });
+          walk(source.slice(start, close), { ...marks, [name]: true });
           i = close + token.length;
           continue;
         }

@@ -187,7 +187,11 @@ export async function startFakeSite(hooks = {}) {
     posts,
     calls,
     protocolErrors,
-    close: () => new Promise(resolve => server.close(resolve)),
+    close: () => new Promise(resolve => {
+      server.close(resolve);
+      // A kept-alive connection would hold the test run open.
+      server.closeAllConnections();
+    }),
     newId: randomUUID,
   };
 }

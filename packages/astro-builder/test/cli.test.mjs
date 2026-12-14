@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, afterEach, before, describe, test } from "node:test";
 import { EXIT, main } from "../src/cli.mjs";
 import { PASSWORD, SITE_ID, startFakeSite } from "./fake-mcp-server.mjs";
 
@@ -77,13 +77,24 @@ describe("check", () => {
     });
   }
 
-  test("refuses a symbolic link in the collection", async () => {
+  test("refuses a symbolic link in the collection", { skip: process.platform === "win32" ? "making a symbolic link needs extra rights on Windows" : false }, async () => {
     const dir = project("https://site.example/mcp", { "a.md": post("A") });
     writeFileSync(path.join(dir, "outside.md"), post("Outside"));
     symlinkSync(path.join(dir, "outside.md"), path.join(dir, "src/content/posts/linked.md"));
     const result = await run(dir, ["check"], { fetch: noNetwork });
     assert.equal(result.code, EXIT.usage);
     assert.match(result.err, /linked\.md: symbolic links are not followed/);
+  });
+
+  test("reads the config named by --config, relative to the current directory", async () => {
+    const dir = project("https://site.example/mcp", { "a.md": post("A") });
+    mkdirSync(path.join(dir, "site/notes"), { recursive: true });
+    writeFileSync(path.join(dir, "site/notes/b.md"), post("B"));
+    writeFileSync(path.join(dir, "site/other.json"), JSON.stringify({ endpoint: "https://site.example/mcp", siteId: SITE_ID, locale: "en", contentDir: "notes" }));
+    const result = await run(dir, ["check", "--config", "site/other.json"], { fetch: noNetwork, env: {} });
+    assert.equal(result.code, EXIT.ok, result.err);
+    assert.match(result.out, /^ok b\.md -> b \(article, en\)$/m);
+    assert.doesNotMatch(result.out, /a\.md/);
   });
 
   test("reports frontmatter it does not send", async () => {
@@ -131,6 +142,11 @@ describe("push and publish against a fake Site", () => {
     });
   });
   after(() => site.close());
+  // Every request the builder sends must be one a Site accepts as a request.
+  afterEach(() => {
+    const errors = site.protocolErrors.splice(0);
+    assert.deepEqual(errors, []);
+  });
   const reset = () => {
     hooks.beforeTool = undefined;
     hooks.beforeHttp = undefined;
@@ -639,6 +655,39 @@ describe("push and publish against a fake Site", () => {
     assert.match(result.err, /note: a\.md: a core__publish_post for this entry never got an answer/);
   });
 
+  test("a pending save settled after its record was removed keeps the Post id", async () => {
+    reset();
+    const dir = project(site.endpoint, { "a.md": post("A") });
+    assert.equal((await run(dir, ["push"])).code, EXIT.ok);
+    const postId = state(dir).posts["a.md"].postId;
+    writeFileSync(path.join(dir, "src/content/posts/a.md"), post("A", "Two."));
+    hooks.beforeHttp = () => ({ status: 502, body: {} });
+    assert.equal((await run(dir, ["push"])).code, EXIT.failed);
+    hooks.beforeHttp = undefined;
+    const saved = state(dir);
+    assert.equal(saved.pending["a.md"].tool, "core__save_post");
+    delete saved.posts["a.md"];
+    writeFileSync(path.join(dir, ".wpx-astro/state.json"), JSON.stringify(saved));
+    let result = await run(dir, ["push"]);
+    assert.equal(result.code, EXIT.ok, result.err);
+    assert.deepEqual({ postId: state(dir).posts["a.md"].postId, version: state(dir).posts["a.md"].version }, { postId, version: 2 });
+    // The state it wrote loads again.
+    result = await run(dir, ["push"]);
+    assert.equal(result.code, EXIT.ok, result.err);
+  });
+
+  test("a pending entry's name is printed without control characters", async () => {
+    reset();
+    const dir = project(site.endpoint, { "a.md": post("A") });
+    const name = "gone\u001b[2J.md";
+    const good = { tool: "core__create_post", args: { siteId: SITE_ID }, idempotencyKey: "k".repeat(32), digest: "A".repeat(43), postType: "article" };
+    mkdirSync(path.join(dir, ".wpx-astro"), { mode: 0o700 });
+    writeFileSync(path.join(dir, ".wpx-astro/state.json"), JSON.stringify({ format: "wpx-astro.state.v1", origin: new URL(site.endpoint).origin, siteId: SITE_ID, posts: {}, pending: { [name]: good } }), { mode: 0o600 });
+    const result = await run(dir, ["push"]);
+    assert.match(result.err, /note: gone\?\[2J\.md: a request for this entry never got an answer/);
+    assert.doesNotMatch(result.err, /\u001b/);
+  });
+
   test("an entry whose file is gone but whose request is pending is reported", async () => {
     reset();
     const dir = project(site.endpoint, { "a.md": post("A"), "b.md": post("B") });
@@ -735,7 +784,7 @@ describe("push and publish against a fake Site", () => {
     assert.match(second.err, /must not contain credentials/);
   });
 
-  test("refuses a content directory that links outside the project", async () => {
+  test("refuses a content directory that links outside the project", { skip: process.platform === "win32" ? "making a symbolic link needs extra rights on Windows" : false }, async () => {
     const dir = project("https://site.example/mcp", {}, { contentDir: "linked" });
     const outside = mkdtempSync(path.join(scratch, "outside-"));
     symlinkSync(outside, path.join(dir, "linked"));

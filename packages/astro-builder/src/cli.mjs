@@ -240,8 +240,8 @@ async function runRemote(command, options, config, posts, io) {
     io.out(`Site ${config.siteId} at ${origin}`);
     for (const [name, request] of Object.entries(state.pending)) {
       const entry = posts.find(post => post.file === name);
-      if (entry === undefined) io.err(`note: ${name}: a request for this entry never got an answer; restore the file and run push to settle it`);
-      else if (!selected.includes(entry)) io.err(`note: ${name}: a ${request.tool} for this entry never got an answer; run push or publish it to settle it`);
+      if (entry === undefined) io.err(`note: ${clean(name)}: a request for this entry never got an answer; restore the file and run push to settle it`);
+      else if (!selected.includes(entry)) io.err(`note: ${clean(name)}: a ${request.tool} for this entry never got an answer; run push or publish it to settle it`);
     }
     let exitCode = EXIT.ok;
     const worsen = code => {
@@ -311,7 +311,9 @@ async function runRemote(command, options, config, posts, io) {
         state.posts[file] = { postId: result.postId, version: result.version, digest, postType };
         io.out(`created ${file} -> ${result.postId}`);
       } else if (tool === "core__save_post") {
-        state.posts[file] = { ...record, version: result.post.version, digest, postType };
+        // A save settled from a pending request may have no record yet (the
+        // record is written with the answer), so the Post id comes from the request.
+        state.posts[file] = { ...(record ?? {}), postId: record?.postId ?? args.postId, version: result.post.version, digest, postType };
         io.out(`${result.post.disposition === "unchanged" ? "unchanged in the Site" : "updated"} ${file} -> version ${result.post.version}`);
       } else {
         const outcome = result.result;

@@ -14,7 +14,7 @@
 // cannot make a run write somewhere else.
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
 
@@ -179,7 +179,9 @@ export function saveState(projectDir, state) {
  * but only under a second, short-lived lock (lock.takeover), and only after
  * reading the lock again there: two runs that both find the same stale lock
  * cannot both remove it, and neither can remove a lock that a live run has
- * just taken.
+ * just taken. A lock.takeover left by a run that died while holding it is
+ * stale in the same way, and is cleared before the takeover (see
+ * clearStaleGuard), so a crash at any point never needs a manual fix.
  */
 export function acquireLock(projectDir) {
   const directory = stateDirectory(projectDir);
@@ -242,13 +244,15 @@ function readLock(file) {
 /** Removes `file` if it is a stale lock, while holding lock.takeover. Answers whether it did. */
 function takeOverStaleLock(directory, file) {
   const guard = path.join(directory, "lock.takeover");
-  const held = createExclusive(guard, `${process.pid}@${hostname()} ${randomUUID()}`);
+  const owner = `${process.pid}@${hostname()} ${randomUUID()}`;
+  let held = createExclusive(guard, owner);
+  if (!held && clearStaleGuard(guard)) held = createExclusive(guard, owner);
   if (!held) return false;
   try {
     const stat = lstatOrNull(file);
     if (stat === null) return true;
     if (stat.isSymbolicLink() || !stat.isFile()) throw new StateError(`${file} is not a regular file; remove it`);
-    if (!lockIsStale(readLock(file))) return false;
+    if (!isStale(file, stat)) return false;
     // Still the same stale file: nobody can replace it while we hold the guard,
     // because taking it over needs the guard and creating it needs it gone.
     if (!sameFile(file, stat)) return false;
@@ -258,6 +262,55 @@ function takeOverStaleLock(directory, file) {
     if (sameFile(guard, held)) unlinkSync(guard);
   }
 }
+
+/**
+ * Removes a lock.takeover left by a run that died while holding it. Answers
+ * whether it removed one.
+ *
+ * The guard is moved aside under a random name before it is removed, and the
+ * file that was moved is checked to be the one judged stale. If another run
+ * cleared the stale guard and took a new one in between, the move caught that
+ * live guard instead: it is linked back in place (which never replaces a file)
+ * and nothing is removed, so a live guard is never lost.
+ */
+function clearStaleGuard(guard) {
+  const stat = lstatOrNull(guard);
+  if (stat === null || stat.isSymbolicLink() || !stat.isFile() || !isStale(guard, stat)) return false;
+  const aside = `${guard}.${randomUUID()}.stale`;
+  try {
+    renameSync(guard, aside);
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw new StateError(`cannot move ${guard} aside: ${error.message}`);
+  }
+  if (sameFile(aside, stat)) {
+    rmSync(aside, { force: true });
+    return true;
+  }
+  try {
+    linkSync(aside, guard);
+  } catch {
+    // A guard is in place again; the one moved aside is no longer needed there.
+  }
+  rmSync(aside, { force: true });
+  return false;
+}
+
+/**
+ * Whether the lock file `file`, as `stat` saw it, is stale: written by a run
+ * on this machine whose process is gone, or still empty well after it was
+ * created (the run died between creating it and writing its owner). It must
+ * still be the same file after it is read.
+ */
+function isStale(file, stat) {
+  const text = readLock(file);
+  if (!sameFile(file, stat)) return false;
+  if (text === "") return Date.now() - stat.mtimeMs > EMPTY_LOCK_GRACE_MS;
+  return lockIsStale(text);
+}
+
+/** How long an empty lock file is taken to be one still being written. */
+const EMPTY_LOCK_GRACE_MS = 60_000;
 
 /** A lock written by a run on this machine whose process is gone. */
 function lockIsStale(text) {

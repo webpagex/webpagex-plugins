@@ -283,11 +283,16 @@ describe("review round 3", () => {
     assert.deepEqual(blocks("First line\n    ## not a heading\n"), [{ type: "core/paragraph", version: 1, content: [text("First line ## not a heading")] }]);
   });
 
-  test("emphasis that never closes costs linear time, and a block's text has a size limit", () => {
+  test("emphasis that never closes, or closes only where it cannot be used, costs linear time, and a block's text has a size limit", () => {
     const started = Date.now();
     assert.equal(parseInline("**** a ".repeat(5000), 1).map(node => node.value).join("").length, 34999);
     parseInline("**a ".repeat(8000), 1);
     parseInline("\\* _ ".repeat(6000), 1);
+    // Each run's close is the last pair, and every one of them is refused but the last.
+    for (const [unit, tail] of [["**** a ", "**end**"], ["____ a ", "__end__"], ["**** a \\* ", "**end**"]]) {
+      const nodes = parseInline(unit.repeat(Math.floor(63000 / unit.length)) + tail, 1);
+      assert.ok(nodes.some(node => node.bold && node.value === "end"));
+    }
     assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
     assert.throws(() => parseInline("a".repeat(65537), 1), /limited to 65536 characters/);
   });
