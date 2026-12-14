@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "webpagex/editorial-publish-workflow",
+  "version": "1.0.0",
+  "title": "Governed Editorial Publish Workflow",
+  "description": "Draft, revise, and submit Posts for governed MCP publication without bypassing separation of duties or generation disclosure.",
+  "compatibility": {
+    "pcvRange": "^1.0.0",
+    "clientHost": "webpagex-mcp-client",
+    "mcpProfile": "2026-07-28",
+    "requiredAbilities": [
+      {
+        "abilityId": "core/get-site",
+        "schemaVersion": 1
+      },
+      {
+        "abilityId": "core/list-posts",
+        "schemaVersion": 1
+      },
+      {
+        "abilityId": "core/create-post",
+        "schemaVersion": 1
+      },
+      {
+        "abilityId": "core/save-post",
+        "schemaVersion": 1
+      },
+      {
+        "abilityId": "core/publish-post",
+        "schemaVersion": 1
+      }
+    ],
+    "bundleFormat": "wpx.skill-bundle.v1",
+    "signatureProfile": "wpx.dsse-ed25519-jcs.v1"
+  },
+  "instructions": "SKILL.md",
+  "regressionFixtures": [
+    "fixtures/draft-and-publish-check.json"
+  ]
+}

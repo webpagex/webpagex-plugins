@@ -1,0 +1,22 @@
+wpx-client-skills
+Copyright 2026 WebpageX
+
+The following files in this package are byte-identical copies of public contract
+schemas and the zero-credential Client Skill verifier from WebpageX core
+(scripts/ecosystem/ and schemas/), distributed here under the Apache License,
+Version 2.0 in accordance with WebpageX core LICENSE (section 2), ADR-0055, and
+ADR-0059:
+
+- src/verify-skill-bundle.mjs
+- src/lib/skill-bundle-verify.mjs
+- src/lib/wpx-contracts.mjs
+- schemas/pcv.v1.json
+- schemas/ecosystem/v1/skill-manifest.schema.json
+- schemas/ecosystem/v1/skill-bundle-attestation.schema.json
+- schemas/ecosystem/v1/catalog-trust-root.schema.json
+- schemas/ecosystem/v1/catalog-snapshot.schema.json
+- schemas/ecosystem/v1/catalog-index.schema.json
+- schemas/ecosystem/v1/catalog-advisories.schema.json
+
+UPSTREAM.json records the exact core commit and SHA-256 digests for all ten
+files.

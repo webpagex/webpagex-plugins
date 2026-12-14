@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "webpagex/astro-content-sync",
+  "version": "1.0.0",
+  "title": "Astro Collection Governed Sync",
+  "description": "Validate, push, and request publication of local Astro Markdown collections into a WebpageX Site via wpx-astro and MCP.",
+  "compatibility": {
+    "pcvRange": "^1.0.0",
+    "clientHost": "wpx-astro",
+    "mcpProfile": "2026-07-28",
+    "requiredAbilities": [
+      {
+        "abilityId": "core/create-post",
+        "schemaVersion": 1
+      },
+      {
+        "abilityId": "core/save-post",
+        "schemaVersion": 1
+      },
+      {
+        "abilityId": "core/publish-post",
+        "schemaVersion": 1
+      }
+    ],
+    "bundleFormat": "wpx.skill-bundle.v1",
+    "signatureProfile": "wpx.dsse-ed25519-jcs.v1"
+  },
+  "instructions": "SKILL.md",
+  "regressionFixtures": [
+    "fixtures/astro-push-check.json"
+  ]
+}

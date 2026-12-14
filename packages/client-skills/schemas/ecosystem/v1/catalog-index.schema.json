@@ -1,0 +1,418 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.webpagex.dev/ecosystem/catalog-index/v1",
+  "title": "Signed Catalog Index v1",
+  "description": "Shared signed artifact catalog index with kind-scoped namespaces and separate compatibility matrices for Plugin, Theme, and Skill releases (ADR-0054).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "catalogVersion",
+    "generatedAt",
+    "artifacts"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "catalogVersion": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "generatedAt": {
+      "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 5000,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/pluginArtifact"
+          },
+          {
+            "$ref": "#/$defs/themeArtifact"
+          },
+          {
+            "$ref": "#/$defs/skillArtifact"
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "artifactId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 105,
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+    },
+    "semver": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 32,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "distribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "downloadUrl": {
+          "$ref": "https://schemas.webpagex.dev/common/safe-uri/v1"
+        },
+        "bundleByteLength": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      }
+    },
+    "pluginArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "version",
+        "publishedAt",
+        "digestRef",
+        "compatibility"
+      ],
+      "properties": {
+        "kind": {
+          "const": "plugin"
+        },
+        "id": {
+          "$ref": "#/$defs/artifactId"
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "publishedAt": {
+          "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+        },
+        "digestRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "algorithm",
+            "digest"
+          ],
+          "properties": {
+            "profile": {
+              "const": "wpx.plugin-release.v1"
+            },
+            "algorithm": {
+              "const": "sha-256"
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 43,
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        },
+        "compatibility": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pcvRange",
+            "platformApi",
+            "protocol",
+            "runtime",
+            "configVersion",
+            "taskTypes"
+          ],
+          "properties": {
+            "pcvRange": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "platformApi": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "min",
+                "max"
+              ],
+              "properties": {
+                "min": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "max": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "protocol": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*/[1-9][0-9]*$"
+            },
+            "runtime": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "major"
+              ],
+              "properties": {
+                "name": {
+                  "const": "node"
+                },
+                "major": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                }
+              }
+            },
+            "configVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "brokerProfile": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "taskTypes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "taskType",
+                  "taskTypeVersion"
+                ],
+                "properties": {
+                  "taskType": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                  },
+                  "taskTypeVersion": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "distribution": {
+          "$ref": "#/$defs/distribution"
+        }
+      }
+    },
+    "themeArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "version",
+        "publishedAt",
+        "digestRef",
+        "compatibility"
+      ],
+      "properties": {
+        "kind": {
+          "const": "theme"
+        },
+        "id": {
+          "$ref": "#/$defs/artifactId"
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "publishedAt": {
+          "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+        },
+        "digestRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "algorithm",
+            "digest"
+          ],
+          "properties": {
+            "profile": {
+              "const": "wpx.theme-release.v2"
+            },
+            "algorithm": {
+              "const": "sha-256"
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 43,
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        },
+        "compatibility": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pcv",
+            "themeApiVersion",
+            "publicProjectionSchema",
+            "bodyFormat",
+            "buildContract"
+          ],
+          "properties": {
+            "pcv": {
+              "$ref": "#/$defs/semver"
+            },
+            "themeApiVersion": {
+              "const": "2"
+            },
+            "publicProjectionSchema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "bodyFormat": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "buildContract": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          }
+        },
+        "distribution": {
+          "$ref": "#/$defs/distribution"
+        }
+      }
+    },
+    "skillArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "version",
+        "publishedAt",
+        "digestRef",
+        "compatibility"
+      ],
+      "properties": {
+        "kind": {
+          "const": "skill"
+        },
+        "id": {
+          "$ref": "#/$defs/artifactId"
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "publishedAt": {
+          "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+        },
+        "digestRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "algorithm",
+            "digest"
+          ],
+          "properties": {
+            "profile": {
+              "const": "wpx.skill-bundle.v1"
+            },
+            "algorithm": {
+              "const": "sha-256"
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 43,
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        },
+        "compatibility": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pcvRange",
+            "clientHost",
+            "mcpProfile",
+            "requiredAbilities",
+            "bundleFormat",
+            "signatureProfile"
+          ],
+          "properties": {
+            "pcvRange": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "clientHost": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "mcpProfile": {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 10,
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            },
+            "requiredAbilities": {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "abilityId",
+                  "schemaVersion"
+                ],
+                "properties": {
+                  "abilityId": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 128,
+                    "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$"
+                  },
+                  "schemaVersion": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "bundleFormat": {
+              "const": "wpx.skill-bundle.v1"
+            },
+            "signatureProfile": {
+              "const": "wpx.dsse-ed25519-jcs.v1"
+            }
+          }
+        },
+        "distribution": {
+          "$ref": "#/$defs/distribution"
+        }
+      }
+    }
+  }
+}

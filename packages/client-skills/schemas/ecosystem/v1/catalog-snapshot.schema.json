@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.webpagex.dev/ecosystem/catalog-snapshot/v1",
+  "title": "Signed Catalog Snapshot v1",
+  "description": "Monotonic freshness snapshot binding trusted catalog index and security advisory feeds to exact SHA-256 digests and expiry (ADR-0054).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "rootVersion",
+    "snapshotVersion",
+    "issuedAt",
+    "expiresAt",
+    "index",
+    "advisories"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "rootVersion": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "snapshotVersion": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "issuedAt": {
+      "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+    },
+    "expiresAt": {
+      "$ref": "https://schemas.webpagex.dev/common/instant/v1"
+    },
+    "index": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "byteLength"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "algorithm",
+            "digest"
+          ],
+          "properties": {
+            "profile": {
+              "const": "wpx.catalog-index.v1"
+            },
+            "algorithm": {
+              "const": "sha-256"
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 43,
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        },
+        "byteLength": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16777216
+        }
+      }
+    },
+    "advisories": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "byteLength"
+      ],
+      "properties": {
+        "sha256": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "algorithm",
+            "digest"
+          ],
+          "properties": {
+            "profile": {
+              "const": "wpx.catalog-advisories.v1"
+            },
+            "algorithm": {
+              "const": "sha-256"
+            },
+            "digest": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 43,
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        },
+        "byteLength": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16777216
+        }
+      }
+    }
+  }
+}

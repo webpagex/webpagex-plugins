@@ -24,7 +24,10 @@ into this repository.
 - `packages/astro-builder` (`wpx-astro`): push an Astro content collection's
   Markdown to a WebpageX Site as Posts through MCP, and ask the Site to publish
   them. Reading Posts back comes next.
-- `packages/client-skills`: client Skill bundles (ADR-0055).
+- `packages/client-skills` (`wpx-client-skills`): offline, zero-credential Client
+  Skill bundle verifier (`wpx-verify-skill`), source validator
+  (`wpx-validate-skill-source`), pinned contracts, and reference Skill
+  bundles (ADR-0055).
 
 ## Working here
 
