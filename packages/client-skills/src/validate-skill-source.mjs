@@ -25,16 +25,18 @@ const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const SECRET_TEXT_PATTERNS = [
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----/,
   /(?<![A-Za-z0-9_-])v1\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/,
+  /(?<![A-Za-z0-9_-])wpx1\.[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/,
   /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])/,
-  /(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_-])/,
+  /(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_-])/,
   /(?<![A-Za-z0-9_-])(?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,})(?![A-Za-z0-9_-])/,
-  /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9_-])/,
+  /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-])/,
+  /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])/,
   /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/,
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/,
   /\bAuthorization"?\s*:\s*"?(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/i,
 ];
 
-const SINGLE_TAIL_SECRET_KEYS = new Set([
+const COMPACT_SECRET_SUFFIXES = [
   "password",
   "passwd",
   "passphrase",
@@ -46,38 +48,59 @@ const SINGLE_TAIL_SECRET_KEYS = new Set([
   "cookies",
   "credentials",
   "credential",
-]);
-
-const TWO_TAIL_SECRET_KEYS = new Set([
-  "api_key",
-  "secret_key",
-  "private_key",
-  "signing_key",
-  "root_key",
-  "session_id",
-  "access_key",
-  "auth_key",
-]);
-
-function tokenizeKey(key) {
-  return key
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-}
+  "apikey",
+  "secretkey",
+  "privatekey",
+  "signingkey",
+  "rootkey",
+  "sessionid",
+  "accesskey",
+  "authkey",
+];
 
 function isForbiddenSecretKey(key) {
-  const tokens = tokenizeKey(key);
-  if (tokens.length === 0) return false;
-  const tail1 = tokens[tokens.length - 1];
-  if (SINGLE_TAIL_SECRET_KEYS.has(tail1)) return true;
-  if (tokens.length >= 2) {
-    const tail2 = `${tokens[tokens.length - 2]}_${tail1}`;
-    if (TWO_TAIL_SECRET_KEYS.has(tail2)) return true;
+  const compact = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (compact.length === 0) return false;
+  return COMPACT_SECRET_SUFFIXES.some(suffix => compact.endsWith(suffix));
+}
+
+function sanitizeKeyForDetail(key) {
+  const cleaned = String(key).replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+  return cleaned.length > 64 ? `${cleaned.slice(0, 61)}...` : cleaned;
+}
+
+function parseYamlScalar(raw, allowTrailingComma = false) {
+  let s = raw.trim();
+  if (allowTrailingComma && s.endsWith(",")) s = s.slice(0, -1).trim();
+  if (s.length === 0 || s.startsWith("#")) return { kind: "blank" };
+
+  const quote = s[0];
+  if (quote === "\"" || quote === "'") {
+    for (let i = 1; i < s.length; i += 1) {
+      if (quote === "\"" && s[i] === "\\") {
+        i += 1;
+        continue;
+      }
+      if (quote === "'" && s[i] === "'" && s[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (s[i] === quote) {
+        const inner = s.slice(1, i).trim();
+        return inner.length === 0 ? { kind: "blank" } : { kind: "quoted", value: inner };
+      }
+    }
+    const rest = s.slice(1).trim();
+    return rest.length === 0 ? { kind: "blank" } : { kind: "quoted", value: rest };
   }
-  return false;
+
+  const commentIdx = s.search(/\s#/);
+  let prefix = (commentIdx >= 0 ? s.slice(0, commentIdx) : s).trim();
+  if (allowTrailingComma && prefix.endsWith(",")) prefix = prefix.slice(0, -1).trim();
+  if (prefix.length === 0 || /^(?:null|~|true|false|\{\}|\[\])$/i.test(prefix)) {
+    return { kind: "blank" };
+  }
+  return /\s/.test(prefix) ? { kind: "prose", value: prefix } : { kind: "token", value: prefix };
 }
 
 function hasPopulatedSecretValue(rootValue) {
@@ -106,6 +129,12 @@ function hasExecutableMode(st) {
   return (st.mode & 0o111) !== 0;
 }
 
+function writableHint(label) {
+  return process.platform === "win32"
+    ? `${label}: POSIX file-mode custody checks require Linux or macOS`
+    : `${label}: group- or world-writable (run chmod -R go-w)`;
+}
+
 function assertPrivateDirectory(dirPath, missingCode = "skill_source_missing", invalidCode = "skill_source_invalid") {
   let st;
   try {
@@ -120,7 +149,7 @@ function assertPrivateDirectory(dirPath, missingCode = "skill_source_missing", i
     refuse(invalidCode, `${dirPath}: directory not owned by current user`);
   }
   if ((st.mode & 0o022) !== 0) {
-    refuse(invalidCode, `${dirPath}: group- or world-writable (run chmod -R go-w)`);
+    refuse(invalidCode, writableHint(dirPath));
   }
   try {
     if (realpathSync(dirPath) !== dirPath) {
@@ -155,7 +184,7 @@ function readDirectoryNames(directory, entryCountRef) {
 }
 
 function describeCustodyFailure(rel, st) {
-  if ((st.mode & 0o022) !== 0) return `${rel}: group- or world-writable (run chmod -R go-w)`;
+  if ((st.mode & 0o022) !== 0) return writableHint(rel);
   if (st.nlink !== 1) return `${rel}: hardlinks forbidden`;
   if (typeof process.getuid === "function" && st.uid !== process.getuid()) return `${rel}: file not owned by current user`;
   return rel;
@@ -196,7 +225,7 @@ function scanSourceTree(sourceDir) {
           refuse("skill_source_invalid", `${rel}: directory not owned by current user`);
         }
         if ((st.mode & 0o022) !== 0) {
-          refuse("skill_source_invalid", `${rel}: group- or world-writable (run chmod -R go-w)`);
+          refuse("skill_source_invalid", writableHint(rel));
         }
         visit(rel, depth + 1);
         continue;
@@ -227,21 +256,78 @@ function scanSourceTree(sourceDir) {
   return files;
 }
 
+const YAML_KEY_LINE_RE = /^(\s*)(?:-\s+)?(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,63})\2\s*:\s*(.*)$/;
+const YAML_ANY_KEY_START_RE = /^(?:-\s+)?(["']?)[A-Za-z_][A-Za-z0-9_.-]{0,63}\1\s*:(?:\s|$)/;
+const ENV_ASSIGN_LINE_RE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]{0,63})\s*=\s*(\S.*)$/;
+const INLINE_KV_RE = /[{,]\s*(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,63})\1\s*:\s*(\{\}|\[\]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^,\s{}\[\]"'#\r\n]+)/g;
+const PLACEHOLDER_VALUE_RE = /^(?:\$[A-Za-z_{}(]|<[^>]+>$)/;
+
 function checkSecretText(text, rel, { isJson = false } = {}) {
   for (const pattern of SECRET_TEXT_PATTERNS) {
     if (pattern.test(text)) refuse("skill_secret_leak_detected", rel);
   }
-  for (const line of text.split(/\r?\n/)) {
+  const lines = text.split(/\r?\n/);
+  let pendingYaml = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     if (/\bcurl\b/.test(line) && /(?:^|\s)(?:-u\s*|--user(?:\s+|=))["']?[^\s"':]+:[^\s"']+/.test(line)) {
       refuse("skill_secret_leak_detected", rel);
     }
-    if (!isJson) {
-      const yamlMatch = /^\s*(?:-\s+)?(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,63})\1\s*:\s*(\S.*)$/.exec(line);
-      if (yamlMatch && isForbiddenSecretKey(yamlMatch[2])) {
-        let val = yamlMatch[3].trim();
-        if (yamlMatch[1] && val.endsWith(",")) val = val.slice(0, -1).trim();
-        const isBlank = val.length === 0 || val.startsWith("#") || /^(?:""|''|null|~|true|false|\{\}|\[\])$/i.test(val);
-        if (!isBlank) refuse("skill_secret_leak_detected", `${rel}:${yamlMatch[2]}`);
+    if (isJson) continue;
+
+    const trimmed = line.trim();
+    if (pendingYaml !== null && trimmed.length > 0 && !trimmed.startsWith("#")) {
+      const lineIndent = line.length - line.trimStart().length;
+      const isKeyLine = YAML_ANY_KEY_START_RE.test(trimmed);
+      if (trimmed.startsWith("- ") && lineIndent >= (pendingYaml.itemIndent ?? pendingYaml.keyIndent)) {
+        if (pendingYaml.itemIndent === null) pendingYaml.itemIndent = lineIndent;
+        if (!isKeyLine) {
+          const nextParsed = parseYamlScalar(trimmed.slice(2), false);
+          if (nextParsed.kind === "quoted" || nextParsed.kind === "token") {
+            refuse("skill_secret_leak_detected", pendingYaml.keyDetail);
+          }
+        }
+      } else {
+        if (pendingYaml.itemIndent === null && lineIndent > pendingYaml.keyIndent && !isKeyLine) {
+          const nextParsed = parseYamlScalar(trimmed, false);
+          if (nextParsed.kind === "quoted" || nextParsed.kind === "token") {
+            refuse("skill_secret_leak_detected", pendingYaml.keyDetail);
+          }
+        }
+        pendingYaml = null;
+      }
+    }
+
+    const yamlMatch = YAML_KEY_LINE_RE.exec(line);
+    if (yamlMatch && isForbiddenSecretKey(yamlMatch[3])) {
+      const indent = yamlMatch[1].length;
+      const quoted = Boolean(yamlMatch[2]);
+      const keyDetail = `${rel}:${sanitizeKeyForDetail(yamlMatch[3])}`;
+      const rhs = yamlMatch[4];
+      const parsed = parseYamlScalar(rhs, quoted);
+      if (parsed.kind === "quoted" || parsed.kind === "token") {
+        refuse("skill_secret_leak_detected", keyDetail);
+      }
+      if (parsed.kind === "blank" && (rhs.trim().length === 0 || rhs.trim().startsWith("#"))) {
+        pendingYaml = { keyDetail, keyIndent: indent, itemIndent: null };
+      }
+    }
+
+    const envMatch = ENV_ASSIGN_LINE_RE.exec(line);
+    if (envMatch && isForbiddenSecretKey(envMatch[1])) {
+      const parsed = parseYamlScalar(envMatch[2], false);
+      const isPlaceholder = (parsed.kind === "quoted" || parsed.kind === "token") && PLACEHOLDER_VALUE_RE.test(parsed.value);
+      if (parsed.kind !== "blank" && parsed.kind !== "prose" && !isPlaceholder) {
+        refuse("skill_secret_leak_detected", `${rel}:${sanitizeKeyForDetail(envMatch[1])}`);
+      }
+    }
+
+    INLINE_KV_RE.lastIndex = 0;
+    for (let match = INLINE_KV_RE.exec(line); match !== null; match = INLINE_KV_RE.exec(line)) {
+      if (!isForbiddenSecretKey(match[2])) continue;
+      const parsed = parseYamlScalar(match[3], false);
+      if (parsed.kind === "quoted" || parsed.kind === "token") {
+        refuse("skill_secret_leak_detected", `${rel}:${sanitizeKeyForDetail(match[2])}`);
       }
     }
   }
@@ -258,7 +344,7 @@ function checkForbiddenJsonKeys(rootValue, rel) {
     }
     for (const key of Object.keys(value)) {
       if (isForbiddenSecretKey(key) && hasPopulatedSecretValue(value[key])) {
-        refuse("skill_secret_leak_detected", `${rel}:${key}`);
+        refuse("skill_secret_leak_detected", `${rel}:${sanitizeKeyForDetail(key)}`);
       }
       stack.push(value[key]);
     }

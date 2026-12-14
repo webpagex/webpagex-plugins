@@ -263,11 +263,18 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
       "",
       "Use `--password-file` or mention applicationPassword conceptually with maxTokens: 100.",
       "Kebab identifier `task-sk-12345678901234567890` is not a secret.",
-      "password: null",
+      "password: null # later",
       "password:   ",
       "credentials: \t",
+      "credentials:",
+      "  token: null",
       "token: \"\"",
       "secret: # placeholder only",
+      "Token: required for push",
+      "- Password: stored in --password-file, never inline",
+      "Authorization: Bearer x",
+      "PASSWORD=$WPX_PW",
+      "Inline {\"token\": null}, {\"password\": {}}, and auth: { password: null }",
       "```json",
       "{",
       "  \"token\": null,",
@@ -281,6 +288,8 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
   writeFileSync(
     path.join(benignDir, "fixtures", "benign-fields.json"),
     JSON.stringify({
+      apikey: null,
+      APIKEY: "",
       token: null,
       password: "",
       credentials: { token: null },
@@ -291,18 +300,35 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
   );
   assert.equal(validateSkillSourceDirectory(benignDir).id, "webpagex/astro-content-sync");
 
-  // Expanded leaked secret formats (WebpageX App Password, sk_live_, gho_/ghs_, xoxb-, AIza, curl -u, YAML password:, prefixed JSON key).
+  // Expanded leaked secret formats (WebpageX App Passwords, AWS AKIA/ASIA, npm_, sk_live_, gho_/ghs_, xoxb-, AIza, curl -u, YAML/env/inline, prefixed & flat JSON keys).
   const secretSamples = [
     ["app-password", "SKILL.md", `v1.019b0000-0000-7000-8000-0000000000aa.${"A".repeat(43)}\n`],
+    ["legacy-app-password", "SKILL.md", `wpx1.${"a".repeat(24)}\n`],
+    ["aws-asia", "SKILL.md", "ASIA0123456789ABCDEF\n"],
+    ["npm-token", "SKILL.md", `npm_${"A".repeat(36)}\n`],
     ["stripe-live", "SKILL.md", `sk_live_${"a".repeat(24)}\n`],
     ["gho-token", "SKILL.md", `gho_${"A".repeat(36)}\n`],
     ["ghs-token", "SKILL.md", `ghs_${"B".repeat(36)}\n`],
     ["slack-bot", "SKILL.md", `xoxb-${"1234567890-abcdef".repeat(2)}\n`],
+    ["slack-short", "SKILL.md", "xoxp-1234567890\n"],
     ["google-api", "SKILL.md", `AIza${"0123456789ABCDEFGHIJKLMNO_pqrstuvwx"}\n`],
     ["curl-short-u", "SKILL.md", "curl -u admin:synthetic-pw https://example.test/api\n"],
     ["curl-attached-u", "SKILL.md", "curl -uadmin:synthetic-pw https://example.test/api\n"],
     ["curl-long-user", "SKILL.md", "curl --user=alice:synthetic-pw https://example.test/api\n"],
     ["yaml-password", "SKILL.md", "password: synthetic-secret-value\n"],
+    ["yaml-next-line", "SKILL.md", "password:\n  hunter2\n"],
+    ["yaml-next-line-colon", "SKILL.md", "password:\n  admin:hunter2\n"],
+    ["yaml-next-line-url", "SKILL.md", "token:\n  https://example.test/secret\n"],
+    ["yaml-next-line-list-colon", "SKILL.md", "password:\n  - user:hunter2\n"],
+    ["yaml-next-line-list", "SKILL.md", "token:\n  - secretval\n"],
+    ["yaml-next-line-list-second", "SKILL.md", "token:\n  - null\n  - hunter2\n"],
+    ["env-export", "SKILL.md", "export WP_APP_PASSWORD=hunter2\n"],
+    ["env-bare", "SKILL.md", "PASSWORD=hunter2\n"],
+    ["inline-json", "SKILL.md", "Inline {\"password\":\"x\"} example\n"],
+    ["inline-nested-json", "SKILL.md", "{\"auth\":{\"password\":\"x\"}}\n"],
+    ["inline-nested-array-json", "SKILL.md", "{\"a\":[{\"password\":\"x\"}]}\n"],
+    ["inline-flow", "SKILL.md", "auth: { password: x }\n"],
+    ["inline-nested-flow", "SKILL.md", "auth: { nested: { password: x } }\n"],
     ["yaml-prefixed-pass", "SKILL.md", "wp_app_password: \"synthetic-secret\"\n"],
     ["json-prefixed-pass", "fixtures/astro-push-check.json", JSON.stringify({ wp_app_password: "synthetic-secret" })],
   ];
@@ -312,6 +338,57 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
     writeFileSync(path.join(dir, targetRel), content, { mode: 0o600 });
     assert.throws(() => validateSkillSourceDirectory(dir), { code: "skill_secret_leak_detected" }, label);
   }
+
+  for (const flatKey of [
+    "apikey",
+    "APIKEY",
+    "accesstoken",
+    "refreshtoken",
+    "clientsecret",
+    "privatekey",
+    "secretkey",
+    "sessionid",
+    "applicationpassword",
+    "authtoken",
+    "bearertoken",
+    "signingkey",
+    "rootkey",
+    "accesskey",
+    "authkey",
+  ]) {
+    const dir = path.join(scratch, `flat-${flatKey}`);
+    copySkillSource(ASTRO_DIR, dir);
+    writeFileSync(
+      path.join(dir, "fixtures", "astro-push-check.json"),
+      JSON.stringify({ [flatKey]: "hunter2hunter2" }),
+      { mode: 0o600 },
+    );
+    assert.throws(
+      () => validateSkillSourceDirectory(dir),
+      err => err.code === "skill_secret_leak_detected" && err.detail === `fixtures/astro-push-check.json:${flatKey}`,
+      flatKey,
+    );
+  }
+
+  // Control characters and overlong JSON keys are sanitized and truncated in refusal details.
+  const longKeyDir = path.join(scratch, "long-control-key");
+  copySkillSource(ASTRO_DIR, longKeyDir);
+  writeFileSync(
+    path.join(longKeyDir, "fixtures", "astro-push-check.json"),
+    JSON.stringify({ [`${"x".repeat(100)}\n\x1bpassword`]: "secret" }),
+    { mode: 0o600 },
+  );
+  assert.throws(
+    () => validateSkillSourceDirectory(longKeyDir),
+    err => {
+      if (err.code !== "skill_secret_leak_detected") return false;
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(err.detail)) return false;
+      const prefix = "fixtures/astro-push-check.json:";
+      if (!err.detail.startsWith(prefix)) return false;
+      const shownKey = err.detail.slice(prefix.length);
+      return shownKey.length === 64 && shownKey.endsWith("...");
+    },
+  );
 });
 
 test("rejects non-object skill.json manifests", t => {
