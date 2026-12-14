@@ -10,11 +10,17 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       matrix:
+        os: [ubuntu-latest]
         node: ["22.18.0", "22", "24"]
+        # macOS names are case-insensitive by default, which the verifier's
+        # case-variant tests must handle.
+        include:
+          - os: macos-latest
+            node: "24"
     steps:
       - uses: actions/checkout@v4
         with:

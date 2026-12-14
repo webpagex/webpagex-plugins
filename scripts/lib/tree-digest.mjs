@@ -1,7 +1,7 @@
 // The digest of a directory tree, used to pin vendored fixtures.
 
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 function sha256File(file) {
@@ -10,6 +10,8 @@ function sha256File(file) {
 
 /** The digest of a directory tree: every file's path and sha-256, in path order. */
 export function treeDigest(dir) {
+  const root = lstatSync(dir);
+  if (root.isSymbolicLink() || !root.isDirectory()) throw new Error(`${dir} is not a directory`);
   const lines = [];
   const walk = relative => {
     for (const entry of readdirSync(path.join(dir, relative), { withFileTypes: true })) {

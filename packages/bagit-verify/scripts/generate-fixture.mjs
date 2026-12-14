@@ -9,7 +9,7 @@
 // Usage: node scripts/generate-fixture.mjs <core-checkout> <output-dir>
 // The output directory must not exist, be empty, or already hold a bag.
 
-import { chmodSync, cpSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -23,19 +23,40 @@ if (process.argv.length !== 4) {
 }
 const CORE = path.resolve(process.argv[2]);
 const OUT = path.resolve(process.argv[3]);
-if (!existsSync(path.join(CORE, CORE_FIXTURE))) {
+/** lstat that answers null for a path that does not exist. */
+function lstatOrNull(target) {
+  try {
+    return lstatSync(target);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+let coreFixture = null;
+try {
+  coreFixture = statSync(path.join(CORE, CORE_FIXTURE));
+} catch {
+  // reported below
+}
+if (!coreFixture?.isFile()) {
   process.stderr.write(`${CORE} has no ${CORE_FIXTURE}; use a core checkout that includes it\n`);
   process.exit(2);
 }
-if (existsSync(OUT) && readdirSync(OUT).length > 0 && !existsSync(path.join(OUT, "bagit.txt"))) {
+const out = lstatOrNull(OUT);
+if (out && (out.isSymbolicLink() || !out.isDirectory())) {
+  process.stderr.write(`refusing to replace ${OUT}: it is not a directory\n`);
+  process.exit(2);
+}
+if (out && readdirSync(OUT).length > 0 && !lstatOrNull(path.join(OUT, "bagit.txt"))?.isFile()) {
   process.stderr.write(`refusing to replace ${OUT}: it is not empty and holds no bag\n`);
   process.exit(2);
 }
 const { buildRichSampleBag } = await import(pathToFileURL(path.join(CORE, CORE_FIXTURE)).href);
 
 const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "wpx-fixture-")));
-chmodSync(dir, 0o700);
 try {
+  chmodSync(dir, 0o700);
   const bag = await buildRichSampleBag(dir);
   rmSync(OUT, { recursive: true, force: true });
   cpSync(bag, OUT, { recursive: true });
