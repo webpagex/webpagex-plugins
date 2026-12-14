@@ -1,0 +1,11 @@
+wpx-bagit-verify
+Copyright 2026 WebpageX
+
+src/verify-site-bag.mjs is a byte-identical copy of WebpageX core's
+scripts/ecosystem/verify-site-bag.mjs. It is the independent offline BagIt
+verifier that WebpageX core's LICENSE (section 2) and ADR-0059 place in the
+open-source periphery, and it is distributed here under the Apache License,
+Version 2.0. UPSTREAM.json records the core commit it was copied from.
+
+test/fixtures/rich-sample is sample data written by WebpageX core's Site
+export writer. It contains no WebpageX core source code.
