@@ -10,6 +10,7 @@
 // from writing the state at once.
 
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
 import path from "node:path";
 
 export const STATE_FORMAT = "wpx-astro.state.v1";
@@ -61,7 +62,7 @@ export function loadState(projectDir, { origin, siteId }) {
     throw new StateError(`${file} is not a ${STATE_FORMAT} file`);
   }
   if (state.origin !== origin || state.siteId !== siteId) {
-    throw new StateError(`${file} belongs to Site ${state.siteId} at ${state.origin}, not ${siteId} at ${origin}`);
+    throw new StateError(`${file} belongs to Site ${state.siteId} at ${state.origin}, not ${siteId} at ${origin}; if nothing was ever created there, delete it`);
   }
   const posts = Object.create(null);
   for (const [name, record] of Object.entries(state.posts)) {
@@ -110,18 +111,44 @@ export function saveState(projectDir, state) {
   }
 }
 
-/** Takes the project's lock, or refuses if another run holds it. Returns the release function. */
+/** Takes the project's lock, or refuses if another live run holds it. Returns the release function. */
 export function acquireLock(projectDir) {
   const file = path.join(projectDir, ".wpx-astro", "lock");
   mkdirSync(path.dirname(file), { recursive: true });
-  let handle;
-  try {
-    handle = openSync(file, "wx");
-  } catch (error) {
-    if (error.code === "EEXIST") throw new StateError(`another wpx-astro run is using this project; if none is, delete ${file}`);
-    throw new StateError(`cannot create ${file}: ${error.message}`);
+  const owner = `${process.pid}@${hostname()}`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let handle;
+    try {
+      handle = openSync(file, "wx");
+    } catch (error) {
+      if (error.code !== "EEXIST") throw new StateError(`cannot create ${file}: ${error.message}`);
+      if (attempt === 0 && lockIsStale(file)) {
+        rmSync(file, { force: true });
+        continue;
+      }
+      throw new StateError(`another wpx-astro run is using this project; if none is, delete ${file}`);
+    }
+    writeSync(handle, `${owner}\n`);
+    closeSync(handle);
+    return () => rmSync(file, { force: true });
   }
-  writeSync(handle, `${process.pid}\n`);
-  closeSync(handle);
-  return () => rmSync(file, { force: true });
+  throw new StateError(`cannot take ${file}`);
+}
+
+/** A lock left by a run on this machine whose process is gone. */
+function lockIsStale(file) {
+  let text;
+  try {
+    text = readFileSync(file, "utf8").trim();
+  } catch {
+    return false;
+  }
+  const match = /^(\d+)@(.+)$/.exec(text);
+  if (!match || match[2] !== hostname()) return false;
+  try {
+    process.kill(Number(match[1]), 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
 }

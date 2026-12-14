@@ -94,6 +94,9 @@ describe("inline", () => {
     ["a long link title", `[a](https://example.com/ "${"t".repeat(301)}")`, /link titles must be 1 to 300/],
     ["an unknown entity", "&bogus;", /&bogus; is not supported/],
     ["a non-character entity", "&#xD800;", /is not a character/],
+    ["a NUL entity", "&#0;", /is not a character/],
+    ["code as link text", "[`npm`](https://example.com/)", /link text must be plain/],
+    ["an empty fragment", "[a](https://example.com/x#)", /#fragment/],
     ["a relative link", "[a](/x)", /absolute http\(s\) URL/],
     ["a mailto link", "[a](mailto:x@example.com)", /must be http\(s\)/],
     ["credentials in a link", "[a](https://u:p@example.com/)", /credentials/],
@@ -128,6 +131,11 @@ describe("blocks", () => {
       },
       { type: "core/list", version: 1, ordered: true, items: [{ content: [text("five")] }, { content: [text("six")] }], start: 5 },
     ]);
+  });
+
+  test("a wrapped line that starts with a number stays in its paragraph", () => {
+    assert.deepEqual(blocks("It happened in\n2024. Then we moved."), [{ type: "core/paragraph", version: 1, content: [text("It happened in 2024. Then we moved.")] }]);
+    assert.equal(blocks("Steps:\n1. one\n2. two")[1].type, "core/list");
   });
 
   test("a loose list stays one list", () => {

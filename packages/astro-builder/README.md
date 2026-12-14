@@ -64,10 +64,20 @@ The body may use paragraphs, `##` to `######` headings, lists (nested by
 indentation, one paragraph per item), quotes with an optional `-- citation`
 line, fenced code with a language, `---` separators, bold, italic,
 strikethrough, inline code, absolute http(s) links with plain text, common
-HTML entities such as `&amp;`, and hard line breaks. Anything else, such as
-images, HTML, tables, reference links, relative links, links with a
-`#fragment`, or blocks inside list items, is refused with its line number
-instead of being dropped or changed. Images arrive in the next slice.
+HTML entities such as `&amp;`, and hard line breaks. Anything WebpageX's
+blocks cannot hold is refused with its line number instead of being dropped or
+changed, including:
+
+- images (they arrive in the next slice), HTML, and tables;
+- reference links, footnotes, relative links, links with a `#fragment` or with
+  parentheses in the URL;
+- formatting inside link text (such as ``[`npm`](...)``), and links inside
+  bold or italic text;
+- headings, code, quotes or a second paragraph inside a list item, and a
+  bulleted list nested in a numbered one (or the other way round);
+- code fences with anything after the language, such as `title="..."`;
+- `Title` underlined with `---` or `===` (use `##`), and HTML entities other
+  than the common ones.
 
 A `short-post` holds up to 8 paragraphs and has a shorter title and excerpt;
 pages and short posts have no categories or tags.
@@ -93,8 +103,9 @@ sent at all.
 `publish` sends the entry's current content and asks the Site to publish it.
 The Site's own policy decides: the answer is published, waiting for a
 person's approval in the Site, or denied with its reasons. The builder only
-reports that answer. It cannot approve anything. An entry that is waiting for
-approval is not sent again until its content changes.
+reports that answer. It cannot approve anything. `publish --all` skips an
+entry that is waiting for approval until its content changes; name the file to
+ask for approval again, for example after a request was rejected.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -118,8 +129,10 @@ and its idempotency key into the state. If the run stops before the Site
 answers, the next run of `push` or `publish` first sends that same request
 again with the same key, so the Site replays its answer instead of acting
 twice, and only then sends anything new for the entry. This holds even if you
-edited the entry in between. Only one run at a time can use a project; a
-second one is refused while `.wpx-astro/lock` exists.
+edited the entry in between. A refused password or an inactive Site leaves the
+request waiting for the next run. Only one run at a time can use a project:
+a second one is refused while `.wpx-astro/lock` belongs to a running process,
+and a lock left by a stopped run on the same machine is taken over.
 
 When a Post was edited in the Site after your last push, the next push or
 publish of that entry stops with exit code 6 rather than overwrite the edit.

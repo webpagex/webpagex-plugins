@@ -282,7 +282,7 @@ export function parseInline(text, line) {
         const after = bracket === null ? "" : rest.slice(bracket[0].length);
         if (bracket !== null && after.startsWith("(")) {
           const link = /^\[([^\]]*)\]\(([^()\s]+)(?:\s+"([^"\n]*)")?\)/.exec(rest);
-          if (!link) throw new MarkdownError(line, "only inline links of the form [text](https://...) are supported");
+          if (!link) throw new MarkdownError(line, "only inline links of the form [text](https://...) are supported; write parentheses in a URL as %28 and %29");
           if (Object.values(marks).some(Boolean)) throw new MarkdownError(line, "links inside bold, italic or struck-through text are not supported");
           flush();
           const label = plainLabel(link[1], line);
@@ -495,7 +495,11 @@ export function compileMarkdown(markdown, { firstLine = 1 } = {}) {
       if (paragraph.length > 0) {
         if (/^ {0,3}(?:=+|-+)[ \t]*$/.test(lines[i])) throw new MarkdownError(firstLine + i, "a line of = or - under text is a setext heading, which is not supported; use ## for a heading, or leave a blank line before --- for a separator");
         if (TABLE_DELIMITER.test(lines[i])) throw new MarkdownError(firstLine + i, "tables are not supported yet");
-        if (startsBlock(lines[i])) break;
+        // Only a list that starts at 1 may interrupt a paragraph, so a wrapped
+        // line such as "2024. Then we moved." stays text.
+        const item = ITEM.exec(lines[i]);
+        const numberedFromOther = item !== null && /\d/.test(item[2]) && Number.parseInt(item[2], 10) !== 1;
+        if (startsBlock(lines[i]) && !numberedFromOther) break;
       }
       paragraph.push(lines[i]);
       i += 1;

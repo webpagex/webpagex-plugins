@@ -180,11 +180,12 @@ function describeError(error) {
 const UNKNOWN_OUTCOME = "the outcome is unknown, and running the same command again is safe";
 
 /** Checks the parts of a completed answer the state will keep. */
-function answerProblem(tool, result) {
+function answerProblem(tool, result, args) {
   const versionOk = value => Number.isInteger(value) && value >= 1;
   if (tool === "core__create_post") return UUIDV7.test(result.postId ?? "") && versionOk(result.version) ? null : "create";
-  if (tool === "core__save_post") return versionOk(result.post?.version) ? null : "save";
+  if (tool === "core__save_post") return versionOk(result.post?.version) && result.post?.postId === args.postId ? null : "save";
   const outcome = result.result;
+  if (args.postId !== undefined && outcome?.postId !== args.postId) return "publish";
   return UUIDV7.test(outcome?.postId ?? "") && versionOk(outcome?.version) && typeof outcome?.publication?.disposition === "string" ? null : "publish";
 }
 
@@ -215,8 +216,10 @@ async function runRemote(command, options, config, posts, io) {
   try {
     const state = loadState(config.projectDir, { origin, siteId: config.siteId });
     io.out(`Site ${config.siteId} at ${origin}`);
-    for (const name of Object.keys(state.pending)) {
-      if (!posts.some(post => post.file === name)) io.err(`note: ${name}: a request for this entry never got an answer; restore the file and run push to settle it`);
+    for (const [name, request] of Object.entries(state.pending)) {
+      const entry = posts.find(post => post.file === name);
+      if (entry === undefined) io.err(`note: ${name}: a request for this entry never got an answer; restore the file and run push to settle it`);
+      else if (!selected.includes(entry)) io.err(`note: ${name}: a ${request.tool} for this entry never got an answer; run push or publish it to settle it`);
     }
     let exitCode = EXIT.ok;
     const worsen = code => {
@@ -238,13 +241,13 @@ async function runRemote(command, options, config, posts, io) {
         result = await client.callTool(tool, { ...args, idempotencyKey });
       } catch (error) {
         if (!(error instanceof McpError)) throw error;
+        // The Site refuses these before it looks up the idempotency key, so they
+        // say nothing about an earlier attempt: keep the request for the next run.
         if (error.kind === "auth" || error.kind === "site" || ["authorization_failed", "site_unavailable"].includes(error.code)) {
-          settle();
           io.err(`${file}: ${clean(error.message)}`);
           return { stop: EXIT.auth };
         }
         if (error.code === "tool_not_found") {
-          settle();
           io.err(`${file}: the Site does not offer ${tool} to this Application Password; check siteId and the Tools the password allows`);
           return { stop: EXIT.auth };
         }
@@ -256,6 +259,7 @@ async function runRemote(command, options, config, posts, io) {
         }
         // Anything else leaves the outcome unknown: keep the request for the next run.
         io.err(`${file}: ${error.kind === "admission" ? describeError(error) : `${clean(error.message)}; ${UNKNOWN_OUTCOME}`}`);
+        io.err(`${file}: if this keeps happening, the request waiting for it is under "pending" in .wpx-astro/state.json`);
         return { stop: EXIT.failed };
       }
 
@@ -274,7 +278,7 @@ async function runRemote(command, options, config, posts, io) {
         }
         return { ok: false };
       }
-      if (answerProblem(tool, result) !== null) {
+      if (answerProblem(tool, result, args) !== null) {
         io.err(`${file}: the Site's answer to ${tool} is missing its Post id or version; ${UNKNOWN_OUTCOME}`);
         return { stop: EXIT.failed };
       }
@@ -310,6 +314,11 @@ async function runRemote(command, options, config, posts, io) {
       // An earlier request for this entry never got an answer: send it again,
       // unchanged and with its key, so the Site replays it rather than acting twice.
       const unanswered = state.pending[post.file];
+      if (unanswered?.tool === "core__publish_post" && post.draft) {
+        io.err(`${post.file}: a publish request for this entry never got an answer, and the entry is now draft: true, so it was not sent again; remove draft: true and run publish to settle it`);
+        worsen(EXIT.failed);
+        continue;
+      }
       if (unanswered !== undefined) {
         io.out(`resending the unanswered ${unanswered.tool} for ${post.file}`);
         const outcome = await send(post.file, unanswered);
@@ -339,8 +348,8 @@ async function runRemote(command, options, config, posts, io) {
           io.out(`already published ${post.file}`);
           continue;
         }
-        if (published?.digest === post.digest && published.disposition === "requires-approval") {
-          io.out(`still waiting for approval ${post.file}`);
+        if (published?.digest === post.digest && published.disposition === "requires-approval" && options.all) {
+          io.out(`still waiting for approval ${post.file} (name the file to ask for approval again)`);
           continue;
         }
         tool = "core__publish_post";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { EXIT, main } from "../src/cli.mjs";
@@ -243,15 +243,40 @@ describe("push and publish against a fake Site", () => {
     assert.equal(state(dir).posts["a.md"].version, 3);
   });
 
-  test("a refused credential stops the run and writes no state", async () => {
+  const WRONG = { WPX_AGENT_APPLICATION_PASSWORD: `v1.019b0000-0000-7000-8000-0000000000bb.${"B".repeat(43)}` };
+
+  test("a refused credential stops the run and records no Post", async () => {
     reset();
-    const dir = project(site.endpoint, { "a.md": post("A") });
-    const result = await run(dir, ["push"], { env: { WPX_AGENT_APPLICATION_PASSWORD: `v1.019b0000-0000-7000-8000-0000000000bb.${"B".repeat(43)}` } });
+    const dir = project(site.endpoint, { "a.md": post("A"), "b.md": post("B") });
+    const result = await run(dir, ["push"], { env: WRONG });
     assert.equal(result.code, EXIT.auth);
     assert.match(result.err, /Application Password was not accepted/);
     assert.deepEqual(state(dir).posts, {});
-    assert.equal(state(dir).pending, undefined);
+    assert.deepEqual(Object.keys(state(dir).pending), ["a.md"]);
   });
+
+  for (const [name, refuse] of [
+    ["a refused password", { env: WRONG }],
+    ["an inactive Site", { http: () => ({ status: 409, body: { error: "site_unavailable" } }) }],
+    ["authorization_failed", { tool: () => ({ content: [{ type: "text", text: JSON.stringify({ resultType: "failed", code: "authorization_failed", message: "no", retryDisposition: "no_retry" }) }], isError: true }) }],
+    ["tool_not_found", { tool: () => ({ content: [{ type: "text", text: JSON.stringify({ resultType: "failed", code: "tool_not_found", message: "Tool not found.", retryDisposition: "no_retry" }) }], isError: true }) }],
+  ]) {
+    test(`a lost create survives ${name} on the resend and is never duplicated`, async () => {
+      reset();
+      const dir = project(site.endpoint, { "a.md": post("A") });
+      hooks.afterTool = () => ({ status: 502, body: {} });
+      assert.equal((await run(dir, ["push"])).code, EXIT.failed);
+      hooks.afterTool = undefined;
+      const postsBefore = site.posts.size;
+      hooks.beforeHttp = refuse.http;
+      hooks.beforeTool = refuse.tool;
+      assert.equal((await run(dir, ["push"], refuse.env ? { env: refuse.env } : {})).code, EXIT.auth);
+      hooks.beforeHttp = undefined;
+      hooks.beforeTool = undefined;
+      assert.equal((await run(dir, ["push"])).code, EXIT.ok);
+      assert.equal(site.posts.size, postsBefore);
+    });
+  }
 
   test("an inactive Site counts as a credential problem", async () => {
     reset();
@@ -407,7 +432,7 @@ describe("push and publish against a fake Site", () => {
     result = await run(dir, ["push"]);
     assert.equal(result.code, EXIT.auth);
     assert.match(result.err, /does not offer core__create_post to this Application Password; check siteId/);
-    assert.equal(state(dir).pending, undefined);
+    assert.equal(state(dir).pending["a.md"].tool, "core__create_post");
   });
 
   test("a refused entry clears its pending request", async () => {
@@ -515,7 +540,7 @@ describe("push and publish against a fake Site", () => {
     reset();
     const dir = project(site.endpoint, { "a.md": post("A") });
     mkdirSync(path.join(dir, ".wpx-astro"));
-    writeFileSync(path.join(dir, ".wpx-astro/lock"), "1\n");
+    writeFileSync(path.join(dir, ".wpx-astro/lock"), `${process.pid}@${hostname()}\n`);
     const result = await run(dir, ["push"]);
     assert.equal(result.code, EXIT.usage);
     assert.match(result.err, /another wpx-astro run is using this project/);
@@ -523,14 +548,115 @@ describe("push and publish against a fake Site", () => {
   });
 
   test("a damaged pending entry is refused", async () => {
+    const good = { tool: "core__create_post", idempotencyKey: "wpx-astro.0123456789abcdef", digest: "A".repeat(43), postType: "article", args: { siteId: SITE_ID } };
+    for (const [name, pending, expected] of [
+      ["unknown tool", { "a.md": { ...good, tool: "core__delete_post" } }, /invalid pending entry for "a\.md"/],
+      ["short key", { "a.md": { ...good, idempotencyKey: "short" } }, /invalid pending entry/],
+      ["other Site", { "a.md": { ...good, args: { siteId: "019b0000-0000-7000-8000-000000000999" } } }, /invalid pending entry/],
+      ["array", [good], /invalid pending list/],
+    ]) {
+      reset();
+      const dir = project(site.endpoint, { "a.md": post("A") });
+      mkdirSync(path.join(dir, ".wpx-astro"));
+      writeFileSync(path.join(dir, ".wpx-astro/state.json"), JSON.stringify({ format: "wpx-astro.state.v1", origin: new URL(site.endpoint).origin, siteId: SITE_ID, posts: {}, pending }));
+      const result = await run(dir, ["push"]);
+      assert.equal(result.code, EXIT.usage, name);
+      assert.match(result.err, expected, name);
+      assert.deepEqual(site.calls, [], name);
+    }
+  });
+
+  test("a resend that fails stops the entry before anything new is sent", async () => {
+    reset();
+    const dir = project(site.endpoint, { "a.md": post("A") });
+    assert.equal((await run(dir, ["push"])).code, EXIT.ok);
+    writeFileSync(path.join(dir, "src/content/posts/a.md"), post("A", "Two."));
+    hooks.beforeHttp = () => ({ status: 502, body: {} });
+    assert.equal((await run(dir, ["push"])).code, EXIT.failed);
+    hooks.beforeHttp = undefined;
+    site.posts.delete(state(dir).posts["a.md"].postId);
+    writeFileSync(path.join(dir, "src/content/posts/a.md"), post("A", "Three."));
+    site.calls.length = 0;
+    const result = await run(dir, ["push"]);
+    assert.equal(result.code, EXIT.failed);
+    assert.deepEqual(site.calls.map(call => call.name), ["core__save_post"]);
+  });
+
+  test("a pending publish is not resent once the entry is a draft", async () => {
+    reset();
+    const dir = project(site.endpoint, { "a.md": post("A") });
+    hooks.beforeHttp = () => ({ status: 502, body: {} });
+    assert.equal((await run(dir, ["publish", "a.md"])).code, EXIT.failed);
+    hooks.beforeHttp = undefined;
+    writeFileSync(path.join(dir, "src/content/posts/a.md"), post("A", "Some text.", "draft: true\n"));
+    site.calls.length = 0;
+    let result = await run(dir, ["push"]);
+    assert.equal(result.code, EXIT.failed);
+    assert.deepEqual(site.calls, []);
+    assert.match(result.err, /entry is now draft: true, so it was not sent again/);
+    result = await run(dir, ["publish", "--all"]);
+    assert.match(result.err, /note: a\.md: a core__publish_post for this entry never got an answer/);
+  });
+
+  test("an entry whose file is gone but whose request is pending is reported", async () => {
+    reset();
+    const dir = project(site.endpoint, { "a.md": post("A"), "b.md": post("B") });
+    hooks.beforeHttp = () => ({ status: 502, body: {} });
+    assert.equal((await run(dir, ["push"])).code, EXIT.failed);
+    hooks.beforeHttp = undefined;
+    rmSync(path.join(dir, "src/content/posts/a.md"));
+    const result = await run(dir, ["push"]);
+    assert.match(result.err, /note: a\.md: a request for this entry never got an answer; restore the file/);
+  });
+
+  test("naming a file asks for approval again", async () => {
+    reset();
+    const dir = project(site.endpoint, { "a.md": post("A") });
+    hooks.publication = () => ({ disposition: "requires-approval", approvalRequestId: "not-an-id" });
+    assert.equal((await run(dir, ["publish", "a.md"])).code, EXIT.ok);
+    assert.equal(state(dir).posts["a.md"].published.approvalRequestId, undefined);
+    site.calls.length = 0;
+    assert.equal((await run(dir, ["publish", "a.md"])).code, EXIT.ok);
+    assert.equal(site.calls.length, 1);
+  });
+
+  test("answers that do not fit the request are not saved", async () => {
+    const answers = [
+      ["create with version 0", () => ({ content: [], structuredContent: { resultType: "completed", correlationId: "x", postId: "019b0000-0000-7000-8000-00000000b001", version: 0, links: [] } })],
+      ["publish for another Post", (name, args) => name === "core__publish_post" ? { content: [], structuredContent: { resultType: "completed", correlationId: "x", result: { postId: "019b0000-0000-7000-8000-00000000b002", version: 2, slug: "a", publication: { disposition: "allow" } }, links: {} } } : undefined],
+      ["publish without a disposition", (name, args) => name === "core__publish_post" ? { content: [], structuredContent: { resultType: "completed", correlationId: "x", result: { postId: args.postId, version: 2, slug: "a", publication: {} }, links: {} } } : undefined],
+      ["save for another Post", (name) => name === "core__save_post" ? { content: [], structuredContent: { resultType: "completed", correlationId: "x", post: { disposition: "updated", postId: "019b0000-0000-7000-8000-00000000b003", version: 2 }, links: {} } } : undefined],
+    ];
+    for (const [name, answer] of answers) {
+      reset();
+      const dir = project(site.endpoint, { "a.md": post("A") });
+      if (name !== "create with version 0") assert.equal((await run(dir, ["push"])).code, EXIT.ok);
+      writeFileSync(path.join(dir, "src/content/posts/a.md"), post("A", "Edited."));
+      const before = name === "create with version 0" ? "{}" : JSON.stringify(state(dir).posts);
+      hooks.beforeTool = answer;
+      const result = await run(dir, [name.startsWith("publish") ? "publish" : "push", ...(name.startsWith("publish") ? ["a.md"] : [])]);
+      assert.equal(result.code, EXIT.failed, name);
+      assert.match(result.err, /missing its Post id or version/, name);
+      assert.equal(JSON.stringify(state(dir).posts), before, name);
+    }
+  });
+
+  test("printed Site text is cut and cleaned", async () => {
+    reset();
+    hooks.publication = () => ({ disposition: "deny", reasonCodes: ["r\u001b1", "x".repeat(400)] });
+    const dir = project(site.endpoint, { "a.md": post("A") });
+    const result = await run(dir, ["publish", "a.md"]);
+    assert.match(result.err, /policy: r\?1, x{300}$/m);
+  });
+
+  test("a stale lock from a finished run is taken over", async () => {
     reset();
     const dir = project(site.endpoint, { "a.md": post("A") });
     mkdirSync(path.join(dir, ".wpx-astro"));
-    writeFileSync(path.join(dir, ".wpx-astro/state.json"), JSON.stringify({ format: "wpx-astro.state.v1", origin: new URL(site.endpoint).origin, siteId: SITE_ID, posts: {}, pending: { "a.md": { tool: "core__delete_post", idempotencyKey: "wpx-astro.0123456789abcdef", digest: "A".repeat(43), postType: "article", args: { siteId: SITE_ID } } } }));
+    writeFileSync(path.join(dir, ".wpx-astro/lock"), `999999999@${hostname()}\n`);
     const result = await run(dir, ["push"]);
-    assert.equal(result.code, EXIT.usage);
-    assert.match(result.err, /invalid pending entry for "a\.md"/);
-    assert.deepEqual(site.calls, []);
+    assert.equal(result.code, EXIT.ok, result.err);
+    assert.equal(existsSync(path.join(dir, ".wpx-astro/lock")), false);
   });
 
   test("refuses plain http to anything but localhost", async () => {
