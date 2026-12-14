@@ -17,7 +17,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -59,13 +59,50 @@ function sha256File(file) {
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
-/** A relative path that stays inside its base directory. */
+/** A plain relative path: no absolute start, and no empty, "." or ".." segment. */
 function isInsidePath(relative) {
   return typeof relative === "string"
     && relative !== ""
-    && relative !== "."
     && !path.isAbsolute(relative)
-    && !relative.split(/[\\/]/).includes("..");
+    && relative.split(/[\\/]/).every(segment => segment !== "" && segment !== "." && segment !== "..");
+}
+
+/**
+ * Why `relative` under `base` is not a real `kind` ("file" or "directory")
+ * inside `base`, or null when it is: it must exist, must not be a symbolic
+ * link, and must still be inside `base` once every link on the way is followed.
+ */
+function containedProblem(base, relative, kind) {
+  const target = path.join(base, relative);
+  let stat;
+  try {
+    stat = lstatSync(target);
+  } catch (error) {
+    return error.code === "ENOENT" || error.code === "ENOTDIR" ? "missing" : `cannot be read (${error.code ?? error.message})`;
+  }
+  if (stat.isSymbolicLink()) return "is a symbolic link";
+  if (kind === "file" ? !stat.isFile() : !stat.isDirectory()) return `is not a ${kind}`;
+  const inside = path.relative(realpathSync(base), realpathSync(target));
+  if (inside === "" || inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) return "leads outside its directory";
+  return null;
+}
+
+// The variables `git rev-parse --local-env-vars` lists, which choose or change
+// the repository git reads, plus GIT_NAMESPACE.
+const GIT_REPOSITORY_ENV = [
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY",
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+  "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+];
+
+/**
+ * git in `core`, with no repository chosen by the environment, no replace refs
+ * changing what a commit holds, and bounds on time and output.
+ */
+function git(core, args, options = {}) {
+  const env = { ...process.env };
+  for (const name of GIT_REPOSITORY_ENV) delete env[name];
+  return execFileSync("git", ["--no-replace-objects", "-C", core, ...args], { env, timeout: 30_000, maxBuffer: 64 * 1024 * 1024, ...options });
 }
 
 /** Problems with the shape of an UPSTREAM.json, so a lock that pins nothing cannot pass. */
@@ -94,7 +131,7 @@ function lockProblems(lock) {
 /** The sha-256 of `relative` as committed at `commit` in the core checkout, or null when it is not there. */
 function sha256AtCommit(core, commit, relative) {
   try {
-    const bytes = execFileSync("git", ["-C", core, "show", `${commit}:${relative}`], { stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 });
+    const bytes = git(core, ["show", `${commit}:${relative}`], { stdio: ["ignore", "pipe", "ignore"] });
     return createHash("sha256").update(bytes).digest("hex");
   } catch {
     return null;
@@ -109,22 +146,25 @@ function sha256AtCommit(core, commit, relative) {
 function coreGitProblem(core) {
   let toplevel;
   try {
-    toplevel = execFileSync("git", ["-C", core, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    toplevel = git(core, ["rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
   } catch (error) {
-    return error.code === "ENOENT" ? "git is not installed or not on PATH" : `${core} is not a git checkout`;
+    if (error.code === "ENOENT") return "git is not installed or not on PATH";
+    if (error.code === "ETIMEDOUT") return "git did not answer in time";
+    return `${core} is not a git checkout`;
   }
   return realpathSync(toplevel) === realpathSync(core) ? null : `${core} is not the root of a git checkout (its repository is ${toplevel})`;
 }
 
 /** The line of a failed generator's output that says what went wrong. */
 function failureLine(error) {
-  const lines = String(error.stderr ?? error.message).split("\n").map(line => line.trim()).filter(Boolean);
+  const output = String(error.stderr ?? "").trim() || String(error.message ?? "");
+  const lines = output.split("\n").map(line => line.trim()).filter(Boolean);
   return lines.find(line => /^[A-Za-z]*Error\b/.test(line)) ?? lines[0] ?? "no output";
 }
 
 function hasCommit(core, commit) {
   try {
-    execFileSync("git", ["-C", core, "cat-file", "-e", `${commit}^{commit}`], { stdio: "ignore" });
+    git(core, ["cat-file", "-e", `${commit}^{commit}`], { stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -140,6 +180,12 @@ function main() {
   let fixtures = 0;
   for (const name of readdirSync(path.join(ROOT, "packages")).sort()) {
     const packageDir = path.join(ROOT, "packages", name);
+    const entry = lstatSync(packageDir);
+    if (entry.isSymbolicLink()) {
+      problems.push(`${name}: is a symbolic link; a package must be a directory in this repository`);
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
     const lockPath = path.join(packageDir, "UPSTREAM.json");
     if (!existsSync(lockPath)) continue;
     let lock;
@@ -159,11 +205,14 @@ function main() {
     for (const file of lock.files ?? []) {
       files += 1;
       const vendored = path.join(packageDir, file.vendored);
-      if (!existsSync(vendored)) problems.push(`${name}/${file.vendored}: missing`);
+      const vendoredProblem = containedProblem(packageDir, file.vendored, "file");
+      if (vendoredProblem) problems.push(`${name}/${file.vendored}: ${vendoredProblem}`);
       else if (sha256File(vendored) !== file.sha256) problems.push(`${name}/${file.vendored}: differs from the sha-256 in UPSTREAM.json`);
       if (core) {
         const upstream = path.join(core, file.upstream);
-        if (!existsSync(upstream)) problems.push(`${name}/${file.vendored}: ${file.upstream} is missing in the core checkout`);
+        const upstreamProblem = containedProblem(core, file.upstream, "file");
+        if (upstreamProblem === "missing") problems.push(`${name}/${file.vendored}: ${file.upstream} is missing in the core checkout`);
+        else if (upstreamProblem) problems.push(`${name}/${file.vendored}: core's ${file.upstream} ${upstreamProblem}`);
         else if (sha256File(upstream) !== file.sha256) problems.push(`${name}/${file.vendored}: core's ${file.upstream} has changed since ${lock.commit.slice(0, 12)}`);
         if (commitKnown && sha256AtCommit(core, lock.commit, file.upstream) !== file.sha256) {
           problems.push(`${name}/${file.vendored}: core's ${file.upstream} at ${lock.commit.slice(0, 12)} is not the vendored copy`);
@@ -173,14 +222,21 @@ function main() {
     for (const fixture of lock.fixtures ?? []) {
       fixtures += 1;
       const directory = path.join(packageDir, fixture.directory);
-      if (!existsSync(directory)) problems.push(`${name}/${fixture.directory}: missing`);
+      const directoryProblem = containedProblem(packageDir, fixture.directory, "directory");
+      if (directoryProblem) problems.push(`${name}/${fixture.directory}: ${directoryProblem}`);
       else if (treeDigest(directory) !== fixture.sha256) problems.push(`${name}/${fixture.directory}: differs from the sha-256 in UPSTREAM.json`);
+      const generatorProblem = containedProblem(packageDir, fixture.generator, "file");
+      if (generatorProblem) {
+        problems.push(`${name}/${fixture.generator}: ${generatorProblem}`);
+        continue;
+      }
       if (core) {
         const scratch = mkdtempSync(path.join(tmpdir(), "wpx-check-upstream-"));
         try {
           const output = path.join(scratch, "fixture");
-          execFileSync(process.execPath, [path.join(packageDir, fixture.generator), core, output], { stdio: ["ignore", "ignore", "pipe"] });
-          if (treeDigest(output) !== fixture.sha256) problems.push(`${name}/${fixture.directory}: core's writer no longer produces this fixture`);
+          execFileSync(process.execPath, [path.join(packageDir, fixture.generator), core, output], { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
+          if (!existsSync(output)) problems.push(`${name}/${fixture.directory}: core's writer produced no fixture`);
+          else if (treeDigest(output) !== fixture.sha256) problems.push(`${name}/${fixture.directory}: core's writer no longer produces this fixture`);
         } catch (error) {
           problems.push(`${name}/${fixture.directory}: regenerating from core failed: ${failureLine(error)}`);
         } finally {

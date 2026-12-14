@@ -11,11 +11,13 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   linkSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -125,9 +127,9 @@ function refusal(dir) {
 
 function cli(entry, args) {
   try {
-    return { status: 0, out: execFileSync(process.execPath, [entry, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) };
+    return { status: 0, out: execFileSync(process.execPath, [entry, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), err: "" };
   } catch (error) {
-    return { status: error.status ?? -1, out: error.stdout ?? "" };
+    return { status: error.status ?? -1, out: error.stdout ?? "", err: error.stderr ?? "" };
   }
 }
 
@@ -231,14 +233,14 @@ const REFUSALS = [
     change: dir => editManifest(dir, manifest => { manifest.formatVersion = 3; }) },
 
   // Layout
-  { name: "an extra payload file outside the records", then: "reseal", code: "site_export_layout_invalid",
+  { name: "an extra payload file outside the records", then: "reseal", code: "site_export_layout_invalid", detail: /^unexpected file in bag: data\/readme\.txt$/,
     change: dir => writeFileSync(path.join(dir, "data/readme.txt"), "not part of an export\n") },
   { name: "a records file the manifest does not list", then: "reseal", code: "site_export_layout_invalid", detail: /unlisted recordSet file/,
     change: dir => writeFileSync(path.join(dir, "data/records/notes.jsonl"), "") },
   { name: "a listed record set whose file is gone", then: "reseal", code: "site_export_layout_invalid", detail: /missing recordSet file data\/records\/terms\.jsonl/,
     change: dir => rmSync(path.join(dir, "data/records/terms.jsonl")) },
-  { name: "a file whose name differs from a real one only in case", then: "keep", code: "site_export_layout_invalid", detail: /unexpected file in bag: data\/Site\.json/,
-    change: dir => writeFileSync(path.join(dir, "data/Site.json"), "{}\n") },
+  { name: "a real file renamed to differ only in case", then: "keep", code: "site_export_layout_invalid", detail: /^unexpected file in bag: data\/Site\.json$/,
+    change: dir => renameSync(path.join(dir, "data/site.json"), path.join(dir, "data/Site.json")) },
   { name: "a symbolic link in the payload", then: "keep", code: "site_export_entry_unsafe", detail: /symbolic link/,
     change: dir => symlinkSync(path.join(dir, "data/site.json"), path.join(dir, "data/alias.json")) },
   { name: "a payload file with a second hard link", then: "keep", code: "site_export_entry_unsafe", detail: /multiple hardlinks/,
@@ -271,9 +273,9 @@ const REFUSALS = [
     change: dir => editManifest(dir, manifest => { manifest.recordSets[1] = { ...manifest.recordSets[0] }; }) },
   { name: "a record set with a negative count", then: "reseal", code: "site_export_manifest_invalid", detail: /invalid recordSets entry/,
     change: dir => editManifest(dir, manifest => { manifest.recordSets[2] = { ...manifest.recordSets[2], records: -1 }; }) },
-  { name: "an older inventory version", then: "reseal", code: "site_export_inventory_unsupported",
+  { name: "an older inventory version", then: "reseal", code: "site_export_inventory_unsupported", detail: /^exclusionsVersion \d+ is not inventory version \d+$/,
     change: dir => editManifest(dir, manifest => { manifest.exclusionsVersion -= 1; }) },
-  { name: "a newer inventory version", then: "reseal", code: "site_export_inventory_unsupported",
+  { name: "a newer inventory version", then: "reseal", code: "site_export_inventory_unsupported", detail: /^exclusionsVersion \d+ is not inventory version \d+$/,
     change: dir => editManifest(dir, manifest => { manifest.exclusionsVersion += 1; }) },
   { name: "no inventory version", then: "reseal", code: "site_export_inventory_unsupported", detail: /missing/,
     change: dir => editManifest(dir, manifest => { delete manifest.exclusionsVersion; }) },
@@ -325,11 +327,11 @@ const REFUSALS = [
     change: editAuditSnapshot(snapshot => ({ ...snapshot, redactionRecordId: sample.exportId.replace(/\d{3}$/, "777") })) },
 
   // sync-complete.json must describe this bag exactly
-  { name: "a sync marker with another manifest digest", then: "keep", code: "site_export_sync_marker_invalid",
+  { name: "a sync marker with another manifest digest", then: "keep", code: "site_export_sync_marker_invalid", detail: /^sync-complete\.json disagrees with BagIt archive$/,
     change: writeMarker({ manifestSha512: "b".repeat(128) }) },
-  { name: "a sync marker with one file too many", then: "keep", code: "site_export_sync_marker_invalid",
+  { name: "a sync marker with one file too many", then: "keep", code: "site_export_sync_marker_invalid", detail: /^sync-complete\.json disagrees with BagIt archive$/,
     change: writeMarker({ fileCount: SAMPLE_REPORT.totalFiles + 1 }) },
-  { name: "a sync marker with an unknown key", then: "keep", code: "site_export_sync_marker_invalid",
+  { name: "a sync marker with an unknown key", then: "keep", code: "site_export_sync_marker_invalid", detail: /^sync-complete\.json disagrees with BagIt archive$/,
     change: writeMarker({ uploader: "x" }) },
 ];
 
@@ -349,6 +351,27 @@ for (const refused of REFUSALS) {
   });
 }
 
+// A second file whose name differs from a real one only in case can exist
+// only where names are case-sensitive: on a case-insensitive file system
+// (the default on macOS and Windows) writing data/Site.json would overwrite
+// data/site.json, so this case is skipped there; the renamed-file case above
+// covers the same refusal everywhere.
+test("refused: a second file whose name differs from a real one only in case", t => {
+  inScratch((copyOf, scratch) => {
+    writeFileSync(path.join(scratch, "probe"), "");
+    if (existsSync(path.join(scratch, "PROBE"))) {
+      t.skip("the scratch file system ignores case in names");
+      return;
+    }
+    const copy = copyOf("case");
+    writeFileSync(path.join(copy, "data/Site.json"), "{}\n");
+    const error = refusal(copy);
+    assert.ok(error, "the verifier accepted the changed bag");
+    assert.equal(error.code, "site_export_layout_invalid", error.message);
+    assert.match(error.detail ?? "", /^unexpected file in bag: data\/Site\.json$/);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Command line
 
@@ -367,6 +390,30 @@ test("the command line exits 0 for a good bag, 1 for a bad one and 2 for bad arg
   });
   assert.equal(cli(CLI, []).status, 2);
   assert.equal(cli(CLI, ["--unknown"]).status, 2);
+});
+
+test("the command line takes --bag-dir=<path>, prints help and plain-text results, and exits 2 on a missing value", () => {
+  assert.equal(JSON.parse(cli(CLI, [`--bag-dir=${SAMPLE}`, "--json"]).out).ok, true);
+  for (const flag of ["--help", "-h"]) {
+    const help = cli(CLI, [flag]);
+    assert.equal(help.status, 0);
+    assert.match(help.out, /^Usage: verify-site-bag\.mjs --bag-dir <path> \[--json\]$/m);
+  }
+  const missing = cli(CLI, ["--bag-dir"]);
+  assert.equal(missing.status, 2);
+  assert.match(missing.err, /missing value for --bag-dir/);
+  assert.equal(cli(CLI, ["--bag-dir="]).status, 2);
+  const good = cli(CLI, ["--bag-dir", SAMPLE]);
+  assert.equal(good.status, 0);
+  assert.equal(good.out, `BAGIT_VERIFY_OK site=${sample.siteId} export=${sample.exportId} files=${SAMPLE_REPORT.totalFiles} media=${SAMPLE_REPORT.mediaVerified} revisions=${SAMPLE_REPORT.revisionsVerified} redacted=${SAMPLE_REPORT.redactedRevisionsVerified} syncMarker=false\n`);
+  inScratch(copyOf => {
+    const copy = copyOf("plain");
+    forgeSiteTitle(copy);
+    const bad = cli(CLI, ["--bag-dir", copy]);
+    assert.equal(bad.status, 1);
+    assert.equal(bad.out, "");
+    assert.match(bad.err, /^BAGIT_VERIFY_FAILED code=site_export_checksum_mismatch detail=.*data\/site\.json/m);
+  });
 });
 
 test("the command line also runs from a symlinked bin entry", () => {

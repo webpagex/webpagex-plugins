@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -70,10 +70,11 @@ function scratchRepository() {
   return { root, demo, core, commit, lock };
 }
 
-function run(root, args) {
+function run(root, args, env = process.env) {
   try {
     const stdout = execFileSync(process.execPath, [path.join(root, "scripts/check-upstream.mjs"), ...args], {
       encoding: "utf8",
+      env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     return { status: 0, stdout, stderr: "" };
@@ -182,6 +183,10 @@ test("check-upstream refuses an UPSTREAM.json that pins nothing or names paths o
       [{ ...lock, files: [{ ...lock.files[0], vendored: "." }] }, /files\[0\] needs relative upstream and vendored paths/],
       [{ ...lock, fixtures: [{ ...lock.fixtures[0], directory: "test/../../fixture" }] }, /fixtures\[0\] needs relative directory/],
       [{ ...lock, fixtures: [{ ...lock.fixtures[0], sha256: "F".repeat(64) }] }, /fixtures\[0\] needs relative directory and generator paths and a sha-256/],
+      [{ ...lock, files: [{ ...lock.files[0], vendored: "./src/answer.mjs" }] }, /files\[0\] needs relative upstream and vendored paths/],
+      [{ ...lock, files: [{ ...lock.files[0], upstream: "lib/./answer.mjs" }] }, /files\[0\] needs relative upstream/],
+      [{ ...lock, fixtures: [{ ...lock.fixtures[0], directory: "test/fixture/" }] }, /fixtures\[0\] needs relative directory/],
+      [{ ...lock, fixtures: [{ ...lock.fixtures[0], generator: "scripts//generate.mjs" }] }, /fixtures\[0\] needs relative directory and generator paths/],
     ];
     for (const [bad, message] of cases) {
       writeLock(demo, bad);
@@ -228,4 +233,107 @@ test("check-upstream shows the error a failing generator threw, not a stack loca
     assert.equal(result.status, 1);
     assert.match(result.stderr, /^UPSTREAM_DRIFT demo\/test\/fixture: regenerating from core failed: TypeError: generator broke$/m);
   });
+});
+
+test("check-upstream refuses symbolic links and paths of the wrong type, in the package and in core", () => {
+  withRepository(({ root, demo, core }) => {
+    const outside = path.join(root, "outside");
+    writeTree(outside, { "answer.mjs": VENDORED, "fixture/bag.txt": "fixture\n", "fixture/data/one.txt": "one\n", "generate.mjs": GENERATOR });
+
+    // The vendored file is a link to an identical file outside the package.
+    rmSync(path.join(demo, "src/answer.mjs"));
+    symlinkSync(path.join(outside, "answer.mjs"), path.join(demo, "src/answer.mjs"));
+    assert.match(run(root, []).stderr, /^UPSTREAM_DRIFT demo\/src\/answer\.mjs: is a symbolic link$/m);
+
+    // A directory on the way is a link that leads outside the package.
+    rmSync(path.join(demo, "src"), { recursive: true });
+    symlinkSync(outside, path.join(demo, "src"));
+    assert.match(run(root, []).stderr, /^UPSTREAM_DRIFT demo\/src\/answer\.mjs: leads outside its directory$/m);
+
+    // The vendored path names a directory.
+    rmSync(path.join(demo, "src"));
+    mkdirSync(path.join(demo, "src/answer.mjs"), { recursive: true });
+    assert.match(run(root, []).stderr, /^UPSTREAM_DRIFT demo\/src\/answer\.mjs: is not a file$/m);
+    rmSync(path.join(demo, "src"), { recursive: true });
+    writeTree(demo, { "src/answer.mjs": VENDORED });
+
+    // The fixture directory is a link, then missing, then a file.
+    renameSync(path.join(demo, "test/fixture"), path.join(root, "moved-fixture"));
+    symlinkSync(path.join(outside, "fixture"), path.join(demo, "test/fixture"));
+    assert.match(run(root, []).stderr, /^UPSTREAM_DRIFT demo\/test\/fixture: is a symbolic link$/m);
+    rmSync(path.join(demo, "test/fixture"));
+    assert.match(run(root, []).stderr, /^UPSTREAM_DRIFT demo\/test\/fixture: missing$/m);
+    writeFileSync(path.join(demo, "test/fixture"), "");
+    assert.match(run(root, []).stderr, /^UPSTREAM_DRIFT demo\/test\/fixture: is not a directory$/m);
+    rmSync(path.join(demo, "test/fixture"));
+    renameSync(path.join(root, "moved-fixture"), path.join(demo, "test/fixture"));
+
+    // The generator is a link to a script outside the package.
+    rmSync(path.join(demo, "scripts/generate.mjs"));
+    symlinkSync(path.join(outside, "generate.mjs"), path.join(demo, "scripts/generate.mjs"));
+    assert.match(run(root, ["--core", core]).stderr, /^UPSTREAM_DRIFT demo\/scripts\/generate\.mjs: is a symbolic link$/m);
+    rmSync(path.join(demo, "scripts/generate.mjs"));
+    writeFileSync(path.join(demo, "scripts/generate.mjs"), GENERATOR);
+
+    // Core's upstream file is a link to an identical file outside core.
+    rmSync(path.join(core, "lib/answer.mjs"));
+    symlinkSync(path.join(outside, "answer.mjs"), path.join(core, "lib/answer.mjs"));
+    assert.match(run(root, ["--core", core]).stderr, /^UPSTREAM_DRIFT demo\/src\/answer\.mjs: core's lib\/answer\.mjs is a symbolic link$/m);
+    rmSync(path.join(core, "lib/answer.mjs"));
+    writeFileSync(path.join(core, "lib/answer.mjs"), VENDORED);
+    assert.equal(run(root, ["--core", core]).status, 0);
+  });
+});
+
+test("check-upstream accepts a name that only starts with two dots, and refuses a symlinked package", () => {
+  withRepository(({ root, demo, lock }) => {
+    writeTree(demo, { "..vendor/answer.mjs": VENDORED });
+    writeLock(demo, { ...lock, files: [{ ...lock.files[0], vendored: "..vendor/answer.mjs" }] });
+    assert.deepEqual(run(root, []), { status: 0, stdout: "UPSTREAM_OK files=1 fixtures=1\n", stderr: "" });
+    writeLock(demo, lock);
+
+    renameSync(demo, path.join(root, "demo-elsewhere"));
+    symlinkSync(path.join(root, "demo-elsewhere"), demo);
+    const linked = run(root, []);
+    assert.equal(linked.status, 1);
+    assert.equal(linked.stderr, "UPSTREAM_DRIFT demo: is a symbolic link; a package must be a directory in this repository\n");
+  });
+});
+
+test("check-upstream shows the command that failed when a generator fails with nothing on stderr", () => {
+  withRepository(({ root, demo, core }) => {
+    writeFileSync(path.join(demo, "scripts/generate.mjs"), "process.exit(3);\n");
+    const result = run(root, ["--core", core]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^UPSTREAM_DRIFT demo\/test\/fixture: regenerating from core failed: Command failed: /m);
+  });
+});
+
+test("check-upstream reports a generator that exits cleanly but writes no fixture", () => {
+  withRepository(({ root, demo, core }) => {
+    writeFileSync(path.join(demo, "scripts/generate.mjs"), "// writes nothing\n");
+    const result = run(root, ["--core", core]);
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, "UPSTREAM_DRIFT demo/test/fixture: core's writer produced no fixture\n");
+  });
+});
+
+test("check-upstream ignores a git repository chosen by the environment", () => {
+  withRepository(({ root, core }) => {
+    const env = { ...process.env, GIT_DIR: path.join(root, "no-such-git-dir"), GIT_WORK_TREE: root, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.bare", GIT_CONFIG_VALUE_0: "maybe" };
+    assert.deepEqual(run(root, ["--core", core], env), { status: 0, stdout: "UPSTREAM_OK files=1 fixtures=1 core=checked\n", stderr: "" });
+  });
+});
+
+test("treeDigest refuses a root that is a symbolic link or not a directory", () => {
+  const scratch = mkdtempSync(path.join(tmpdir(), "wpx-tree-digest-test-"));
+  try {
+    writeTree(path.join(scratch, "real"), FIXTURE);
+    symlinkSync(path.join(scratch, "real"), path.join(scratch, "link"));
+    assert.equal(typeof treeDigest(path.join(scratch, "real")), "string");
+    assert.throws(() => treeDigest(path.join(scratch, "link")), /is not a directory/);
+    assert.throws(() => treeDigest(path.join(scratch, "real/bag.txt")), /is not a directory/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
