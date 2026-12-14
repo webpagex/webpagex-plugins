@@ -229,7 +229,8 @@ function createExclusive(file, text) {
     }
   } catch (error) {
     if (error instanceof StateError) throw error;
-    throw new StateError(`cannot create ${file}: ${error.message}`);
+    const links = ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(error.code) ? " (the lock needs a file system that supports hard links)" : "";
+    throw new StateError(`cannot create ${file}: ${error.message}${links}`);
   } finally {
     rmSync(temporary, { force: true });
   }
@@ -275,7 +276,9 @@ function clearDeadLock(file) {
     if (error.code === "EEXIST") return false;
     throw new StateError(`cannot claim ${file}: ${error.message}`);
   }
-  if (readLock(claim) !== text) {
+  // Asked again once the claim holds the file still: a lock in an older
+  // format has no random id, so the same text could now be a live run's.
+  if (readLock(claim) !== text || !lockIsStale(text)) {
     rmSync(claim, { force: true });
     return false;
   }

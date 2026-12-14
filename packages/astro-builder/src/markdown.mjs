@@ -186,13 +186,6 @@ const MARKS = [
   ["_", "italic"],
 ];
 
-/** `text` without the spaces and tabs at its end. */
-function trimEndSpaces(text) {
-  let end = text.length;
-  while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end -= 1;
-  return text.slice(0, end);
-}
-
 /** The length of the run of `ch` that starts at `at`, counting no further than `max`. */
 function runLength(source, at, ch, max = Infinity) {
   let run = 0;
@@ -323,11 +316,26 @@ export function parseInline(text, line) {
   const walk = (source, marks) => {
     const memo = { stretch: new Map(), fromSpecial: new Map() };
     let closeBracket = -2;
-    let buffer = "";
+    // The text read since the last node, kept as its pieces up to the last
+    // character that is not a space or tab, and the spaces and tabs after it,
+    // so a soft break can drop those without reading the whole text again.
+    let pieces = [];
+    let trailing = "";
+    const add = text => {
+      let end = text.length;
+      while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end -= 1;
+      if (end === 0) {
+        trailing += text;
+        return;
+      }
+      pieces.push(trailing, text.slice(0, end));
+      trailing = text.slice(end);
+    };
     let i = 0;
     const flush = () => {
-      push(buffer, marks);
-      buffer = "";
+      push(pieces.join("") + trailing, marks);
+      pieces = [];
+      trailing = "";
     };
     while (i < source.length) {
       if (source[i] === " ") {
@@ -341,7 +349,7 @@ export function parseInline(text, line) {
           i = end + 1;
           while (source[i] === " " || source[i] === "\t") i += 1;
         } else {
-          buffer += source.slice(i, end);
+          add(source.slice(i, end));
           i = end;
         }
         continue;
@@ -356,20 +364,20 @@ export function parseInline(text, line) {
       }
       if (source[i] === "\n") {
         // A soft line break: the spaces around it are not part of the text.
-        buffer = `${trimEndSpaces(buffer)} `;
+        trailing = " ";
         i += 1;
         while (source[i] === " " || source[i] === "\t") i += 1;
         continue;
       }
       if (source[i] === "\\" && i + 1 < source.length && /[!-/:-@[-`{-~]/.test(source[i + 1])) {
-        buffer += source[i + 1];
+        add(source[i + 1]);
         i += 2;
         continue;
       }
       if (source[i] === "&") {
         const entity = /^&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/.exec(rest);
         if (entity) {
-          buffer += decodeEntity(entity, line);
+          add(decodeEntity(entity, line));
           i += entity[0].length;
           continue;
         }
@@ -428,7 +436,7 @@ export function parseInline(text, line) {
           continue;
         }
       }
-      buffer += source[i];
+      add(source[i]);
       i += 1;
     }
     flush();
