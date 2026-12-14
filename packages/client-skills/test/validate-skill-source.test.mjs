@@ -274,7 +274,15 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
       "- Password: stored in --password-file, never inline",
       "Authorization: Bearer x",
       "PASSWORD=$WPX_PW",
-      "Inline {\"token\": null}, {\"password\": {}}, and auth: { password: null }",
+      "api_key: <your-api-key>",
+      "api_key: <YOUR_API_KEY>",
+      "API_KEY=<your-api-key>",
+      "The shape is `{id: string, token: string}`.",
+      "Inputs (name, secret: none) are optional.",
+      "Returns the id, token: the session token for later.",
+      "See {a: 1}, token: the session token for later.",
+      "See {a: 1}, token: the session token, and {b: 2}",
+      "Inline {\"token\": null}, {\"password\": {}}, {token: <token>}, {password: none # doc comment}, {\"api_key\": \"<your-api-key>\"}, and auth: { password: null }",
       "```json",
       "{",
       "  \"token\": null,",
@@ -294,6 +302,9 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
       password: "",
       credentials: { token: null },
       passwordFile: "/run/secrets/pw",
+      possessionId: "pos-123",
+      possession_id: "pos-456",
+      obsessionId: "obs-1",
       maxTokens: 100,
     }),
     { mode: 0o600 },
@@ -329,6 +340,49 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
     ["inline-nested-array-json", "SKILL.md", "{\"a\":[{\"password\":\"x\"}]}\n"],
     ["inline-flow", "SKILL.md", "auth: { password: x }\n"],
     ["inline-nested-flow", "SKILL.md", "auth: { nested: { password: x } }\n"],
+    ["inline-escaped-single-quote", "SKILL.md", "{msg: 'it\\'s ok', password: 'secret'}\n"],
+    ["md-inline-password-prose", "SKILL.md", "Log in with user: admin, password: hunter2 on staging.\n"],
+    ["md-inline-token-prose", "SKILL.md", "Use user admin, token: ghx9f8a7b6c5d4 for the API.\n"],
+    ["yaml-inline-list-password", "fixtures/s.yaml", "- user: admin, password: hunter2\n"],
+    ["txt-inline-password", "fixtures/s.txt", "user: admin, password: hunter2\n"],
+    ["js-multiline-object-password", "fixtures/cfg.js", "const cfg = {\n  user: \"admin\", password: \"hunter2\",\n};\n"],
+    ["yaml-inline-apostrophe-brace", "fixtures/s.yaml", "cfg: {note: it's here, password: hunter2}\n"],
+    ["md-inline-apostrophe-brace", "SKILL.md", "{note: it's here, password: hunter2}\n"],
+    ["md-inline-unclosed-quote-brace", "SKILL.md", "{a: \"oops, password: hunter2}\n"],
+    ["yaml-inline-after-close-brace", "fixtures/s.yaml", "x: {a: 1}, password: hunter2\n"],
+    ["md-inline-after-close-brace", "SKILL.md", "x: {a: 1}, password: hunter2\n"],
+    ["md-inline-brace-prose-value", "SKILL.md", "{note: it's here, password: the secret passphrase}\n"],
+    ["md-inline-stray-close-brace-prose", "SKILL.md", "{a: \"}\", password: the secret}\n"],
+    ["md-inline-prose-with-secret-word", "SKILL.md", "Returns the id, token: the ghx9f8a7b6c5d4\n"],
+    ["env-jsessionid", "fixtures/s.env", "JSESSIONID=A1B2C3D4E5F6\n"],
+    ["yaml-jsessionid", "fixtures/s.yaml", "jsessionid: A1B2C3D4E5F6\n"],
+    ["yaml-wpsessionid", "fixtures/s.yaml", "wpsessionid: abc\n"],
+    ["md-inline-type-trailing-secret", "SKILL.md", "{password: none hunter2}\n"],
+    ["md-inline-type-uppercase", "SKILL.md", "{token: String}\n"],
+    ["md-inline-quoted-type", "SKILL.md", "{\"token\": \"string\"}\n"],
+    ["md-yaml-angle-secret", "SKILL.md", "password: <hunter2>\n"],
+    ["md-inline-angle-secret", "SKILL.md", "{password: <Xk9fQ2mLp8>}\n"],
+    ["md-inline-angle-trailing-secret", "SKILL.md", "{api_key: \"<your-api-key>\" hunter2}\n"],
+    ["yaml-env-var-ref-refused", "fixtures/s.yaml", "password: $WPX_PW\n"],
+    ["md-env-var-trailing-secret", "SKILL.md", "PASSWORD=$WPX_PW hunter2\n"],
+    ["md-env-multiword-passphrase", "SKILL.md", "PASSPHRASE=correct horse battery staple\n"],
+    ["md-inline-type-attached-hash", "SKILL.md", "{password: none#hunter2}\n"],
+    ["md-inline-angle-attached-hash", "SKILL.md", "{api_key: <your-api-key>#hunter2}\n"],
+    ["md-inline-stray-close-nested-open-prose", "SKILL.md", "{a: \"}\", password: the secret passphrase, b: {c: 1}}\n"],
+    ["md-inline-bracket-trailing-secret", "SKILL.md", "x {password: string]Xk9fQ2mLp8}\n"],
+    ["md-inline-semicolon-trailing-secret", "SKILL.md", "user admin, password: see below; Xk9fQ2mLp8\n"],
+    ["trailing-after-blank-env", "fixtures/secrets.env", "PASSWORD=\"\" hunter2\n"],
+    ["trailing-after-var-env", "fixtures/secrets.env", "PASSWORD=\"$WPX_PW\" hunter2\n"],
+    ["trailing-after-angle-md", "SKILL.md", "api_key: \"<your-api-key>\" hunter2\n"],
+    ["env-default-val", "fixtures/secrets.env", "WPX_PASSWORD=${WPX_PW:-hunter2}\n"],
+    ["env-subshell", "fixtures/secrets.env", "PASSWORD=\"$(echo hunter2)\"\n"],
+    ["non-md-yaml-passphrase", "fixtures/secrets.yaml", "passphrase: correct horse battery staple\n"],
+    ["non-md-yaml-next-line-prose", "fixtures/secrets.yaml", "password:\n  correct horse battery staple\n"],
+    ["non-md-yaml-bearer-prose", "fixtures/secrets.yaml", "api_key: Bearer abcdefgh\n"],
+    ["non-md-env-multiword", "fixtures/secrets.env", "PASSWORD=correct horse battery staple\n"],
+    ["non-md-env-angle", "fixtures/secrets.env", "API_KEY=<hunter2>\n"],
+    ["non-md-yaml-angle", "fixtures/secrets.yaml", "api_key: <your-api-key>\n"],
+    ["non-md-inline-type", "fixtures/inline.yaml", "{id: string, token: string}\n"],
     ["yaml-prefixed-pass", "SKILL.md", "wp_app_password: \"synthetic-secret\"\n"],
     ["json-prefixed-pass", "fixtures/astro-push-check.json", JSON.stringify({ wp_app_password: "synthetic-secret" })],
   ];
@@ -348,6 +402,16 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
     "privatekey",
     "secretkey",
     "sessionid",
+    "SESSIONID",
+    "sessionId",
+    "session_id",
+    "user_session_id",
+    "userSessionId",
+    "wp_sessionid",
+    "wpSessionId",
+    "JSESSIONID",
+    "jsessionid",
+    "wpsessionid",
     "applicationpassword",
     "authtoken",
     "bearertoken",
@@ -370,24 +434,36 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
     );
   }
 
-  // Control characters and overlong JSON keys are sanitized and truncated in refusal details.
+  // Control, bidi, and overlong JSON keys are sanitized and truncated in refusal details.
   const longKeyDir = path.join(scratch, "long-control-key");
   copySkillSource(ASTRO_DIR, longKeyDir);
   writeFileSync(
     path.join(longKeyDir, "fixtures", "astro-push-check.json"),
-    JSON.stringify({ [`${"x".repeat(100)}\n\x1bpassword`]: "secret" }),
+    JSON.stringify({ [`${"x".repeat(100)}\n\x1b\u202e\u200fpassword`]: "secret" }),
     { mode: 0o600 },
   );
   assert.throws(
     () => validateSkillSourceDirectory(longKeyDir),
     err => {
       if (err.code !== "skill_secret_leak_detected") return false;
-      if (/[\u0000-\u001f\u007f-\u009f]/.test(err.detail)) return false;
+      if (/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(err.detail)) return false;
       const prefix = "fixtures/astro-push-check.json:";
       if (!err.detail.startsWith(prefix)) return false;
       const shownKey = err.detail.slice(prefix.length);
       return shownKey.length === 64 && shownKey.endsWith("...");
     },
+  );
+
+  const bidiKeyDir = path.join(scratch, "bidi-control-key");
+  copySkillSource(ASTRO_DIR, bidiKeyDir);
+  writeFileSync(
+    path.join(bidiKeyDir, "fixtures", "astro-push-check.json"),
+    JSON.stringify({ ["abc\u202e\u200fpassword"]: "secret" }),
+    { mode: 0o600 },
+  );
+  assert.throws(
+    () => validateSkillSourceDirectory(bidiKeyDir),
+    err => err.code === "skill_secret_leak_detected" && err.detail === "fixtures/astro-push-check.json:abc??password",
   );
 });
 
@@ -598,4 +674,22 @@ test("runValidateSkillSourceCli refuses symlinked skills root when running --all
   });
   assert.equal(code, 1);
   assert.equal(JSON.parse(stderr).code, "skill_source_invalid");
+});
+
+test("scales linearly on ~1.87 MiB single-line Markdown docs with repeated prose-exempt clauses", t => {
+  const scratch = makeScratchDir(t);
+  const repeated = ", password: the value".repeat(85_000);
+  for (const [label, line] of [
+    ["no-brace", `x${repeated}\n`],
+    ["trailing-brace", `x${repeated} {}\n`],
+  ]) {
+    const dir = path.join(scratch, label);
+    copySkillSource(ASTRO_DIR, dir);
+    writeFileSync(path.join(dir, "SKILL.md"), line, { mode: 0o600 });
+    const started = performance.now();
+    const res = validateSkillSourceDirectory(dir);
+    const elapsedMs = performance.now() - started;
+    assert.equal(res.id, "webpagex/astro-content-sync", label);
+    assert.ok(elapsedMs < 5_000, `${label} took ${elapsedMs.toFixed(1)} ms (expected linear < 5000 ms)`);
+  }
 });

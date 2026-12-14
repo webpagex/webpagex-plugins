@@ -53,19 +53,27 @@ const COMPACT_SECRET_SUFFIXES = [
   "privatekey",
   "signingkey",
   "rootkey",
-  "sessionid",
   "accesskey",
   "authkey",
+];
+
+const BENIGN_SESSIONID_SUFFIXES = [
+  "possessionid",
+  "obsessionid",
 ];
 
 function isForbiddenSecretKey(key) {
   const compact = key.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (compact.length === 0) return false;
-  return COMPACT_SECRET_SUFFIXES.some(suffix => compact.endsWith(suffix));
+  if (COMPACT_SECRET_SUFFIXES.some(suffix => compact.endsWith(suffix))) return true;
+  if (compact.endsWith("sessionid")) {
+    return !BENIGN_SESSIONID_SUFFIXES.some(benign => compact.endsWith(benign));
+  }
+  return false;
 }
 
 function sanitizeKeyForDetail(key) {
-  const cleaned = String(key).replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+  const cleaned = String(key).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "?");
   return cleaned.length > 64 ? `${cleaned.slice(0, 61)}...` : cleaned;
 }
 
@@ -77,17 +85,20 @@ function parseYamlScalar(raw, allowTrailingComma = false) {
   const quote = s[0];
   if (quote === "\"" || quote === "'") {
     for (let i = 1; i < s.length; i += 1) {
-      if (quote === "\"" && s[i] === "\\") {
-        i += 1;
-        continue;
-      }
-      if (quote === "'" && s[i] === "'" && s[i + 1] === "'") {
-        i += 1;
-        continue;
+      if (s[i] === "\\" || (quote === "'" && s[i] === "'")) {
+        if (s[i] === "\\" || s[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
       }
       if (s[i] === quote) {
-        const inner = s.slice(1, i).trim();
-        return inner.length === 0 ? { kind: "blank" } : { kind: "quoted", value: inner };
+        const afterQuote = s.slice(i + 1);
+        const rest = allowTrailingComma ? afterQuote.replace(/^\s*,/, "") : afterQuote;
+        if (rest.trim().length === 0 || /^\s+#/.test(rest)) {
+          const inner = s.slice(1, i).trim();
+          return inner.length === 0 ? { kind: "blank" } : { kind: "quoted", value: inner };
+        }
+        return { kind: "token", value: s };
       }
     }
     const rest = s.slice(1).trim();
@@ -260,9 +271,48 @@ const YAML_KEY_LINE_RE = /^(\s*)(?:-\s+)?(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,63})\
 const YAML_ANY_KEY_START_RE = /^(?:-\s+)?(["']?)[A-Za-z_][A-Za-z0-9_.-]{0,63}\1\s*:(?:\s|$)/;
 const ENV_ASSIGN_LINE_RE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]{0,63})\s*=\s*(\S.*)$/;
 const INLINE_KV_RE = /[{,]\s*(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,63})\1\s*:\s*(\{\}|\[\]|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^,\s{}\[\]"'#\r\n]+)/g;
-const PLACEHOLDER_VALUE_RE = /^(?:\$[A-Za-z_{}(]|<[^>]+>$)/;
+const ENV_VAR_REF_RE = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
+const ANGLE_PLACEHOLDER_RE = /^<(?:[a-z]{2,}(?:-[a-z]{2,})+|YOUR(?:_[A-Z]{2,})+|placeholder|redacted|omitted|token|secret|password|passphrase|key|value)>$/;
+const MD_DOC_TYPE_WORDS = new Set([
+  "string",
+  "number",
+  "boolean",
+  "object",
+  "array",
+  "any",
+  "unknown",
+  "void",
+  "never",
+  "undefined",
+  "none",
+  "optional",
+  "required",
+]);
+const MD_PROSE_LEAD_WORDS = new Set([
+  "a", "an", "the", "no", "not", "none", "never", "only",
+  "optional", "required", "empty", "omitted", "redacted",
+  "stored", "read", "loaded", "passed", "provided", "supplied",
+  "returned", "issued", "generated", "used", "set", "configured",
+  "must", "should", "can", "may", "will", "is", "are", "see",
+  "for", "from", "in", "of", "to", "via", "when", "if",
+]);
+const MD_PROSE_WORD_RE = /^`?(?:--[a-z][a-z-]{1,30}|[A-Za-z][a-z'-]{0,24}|[A-Z]{2,5})`?[.,;:!?)]?$/;
+const INLINE_VALUE_END_CHARS = new Set([",", "}", ")", ";", "`"]);
 
-function checkSecretText(text, rel, { isJson = false } = {}) {
+function isAllowedPlaceholder(parsed, { isMarkdown, allowEnvVarRef }) {
+  if (parsed.kind !== "token" && parsed.kind !== "quoted") return false;
+  if (allowEnvVarRef && ENV_VAR_REF_RE.test(parsed.value)) return true;
+  if (isMarkdown && ANGLE_PLACEHOLDER_RE.test(parsed.value)) return true;
+  return false;
+}
+
+function isRefusedScalar(parsed, { allowProse, isMarkdown, allowEnvVarRef = false }) {
+  if (parsed.kind === "blank") return false;
+  if (parsed.kind === "prose") return !allowProse;
+  return !isAllowedPlaceholder(parsed, { isMarkdown, allowEnvVarRef });
+}
+
+function checkSecretText(text, rel, { isJson = false, isMarkdown = false } = {}) {
   for (const pattern of SECRET_TEXT_PATTERNS) {
     if (pattern.test(text)) refuse("skill_secret_leak_detected", rel);
   }
@@ -283,14 +333,14 @@ function checkSecretText(text, rel, { isJson = false } = {}) {
         if (pendingYaml.itemIndent === null) pendingYaml.itemIndent = lineIndent;
         if (!isKeyLine) {
           const nextParsed = parseYamlScalar(trimmed.slice(2), false);
-          if (nextParsed.kind === "quoted" || nextParsed.kind === "token") {
+          if (isRefusedScalar(nextParsed, { allowProse: isMarkdown, isMarkdown })) {
             refuse("skill_secret_leak_detected", pendingYaml.keyDetail);
           }
         }
       } else {
         if (pendingYaml.itemIndent === null && lineIndent > pendingYaml.keyIndent && !isKeyLine) {
           const nextParsed = parseYamlScalar(trimmed, false);
-          if (nextParsed.kind === "quoted" || nextParsed.kind === "token") {
+          if (isRefusedScalar(nextParsed, { allowProse: isMarkdown, isMarkdown })) {
             refuse("skill_secret_leak_detected", pendingYaml.keyDetail);
           }
         }
@@ -305,7 +355,7 @@ function checkSecretText(text, rel, { isJson = false } = {}) {
       const keyDetail = `${rel}:${sanitizeKeyForDetail(yamlMatch[3])}`;
       const rhs = yamlMatch[4];
       const parsed = parseYamlScalar(rhs, quoted);
-      if (parsed.kind === "quoted" || parsed.kind === "token") {
+      if (isRefusedScalar(parsed, { allowProse: isMarkdown, isMarkdown })) {
         refuse("skill_secret_leak_detected", keyDetail);
       }
       if (parsed.kind === "blank" && (rhs.trim().length === 0 || rhs.trim().startsWith("#"))) {
@@ -316,16 +366,95 @@ function checkSecretText(text, rel, { isJson = false } = {}) {
     const envMatch = ENV_ASSIGN_LINE_RE.exec(line);
     if (envMatch && isForbiddenSecretKey(envMatch[1])) {
       const parsed = parseYamlScalar(envMatch[2], false);
-      const isPlaceholder = (parsed.kind === "quoted" || parsed.kind === "token") && PLACEHOLDER_VALUE_RE.test(parsed.value);
-      if (parsed.kind !== "blank" && parsed.kind !== "prose" && !isPlaceholder) {
+      if (isRefusedScalar(parsed, { allowProse: false, isMarkdown, allowEnvVarRef: true })) {
         refuse("skill_secret_leak_detected", `${rel}:${sanitizeKeyForDetail(envMatch[1])}`);
       }
     }
 
     INLINE_KV_RE.lastIndex = 0;
+    let bracePos = 0;
+    let braceDepth = 0;
+    let lineHasClose = null;
+    let braceBalance = null;
+    let braceSuffixMin = null;
+    const hasUnmatchedCloseAhead = startIdx => {
+      if (lineHasClose === null) lineHasClose = line.includes("}");
+      if (!lineHasClose) return false;
+      if (braceBalance === null) {
+        const len = line.length;
+        braceBalance = new Int32Array(len + 1);
+        for (let k = 0; k < len; k += 1) {
+          const ch = line[k];
+          braceBalance[k + 1] = braceBalance[k] + (ch === "{" ? 1 : ch === "}" ? -1 : 0);
+        }
+        braceSuffixMin = new Int32Array(len + 1);
+        braceSuffixMin[len] = braceBalance[len];
+        for (let k = len - 1; k >= 0; k -= 1) {
+          braceSuffixMin[k] = Math.min(braceBalance[k], braceSuffixMin[k + 1]);
+        }
+      }
+      return braceSuffixMin[startIdx] < braceBalance[startIdx];
+    };
     for (let match = INLINE_KV_RE.exec(line); match !== null; match = INLINE_KV_RE.exec(line)) {
       if (!isForbiddenSecretKey(match[2])) continue;
-      const parsed = parseYamlScalar(match[3], false);
+      const rawVal = match[3];
+      const parsed = parseYamlScalar(rawVal, false);
+      if (parsed.kind === "blank") continue;
+      if (!isMarkdown) {
+        if (parsed.kind === "quoted" || parsed.kind === "token") {
+          refuse("skill_secret_leak_detected", `${rel}:${sanitizeKeyForDetail(match[2])}`);
+        }
+        continue;
+      }
+
+      while (bracePos < match.index) {
+        const ch = line[bracePos];
+        if (ch === "{") braceDepth += 1;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        bracePos += 1;
+      }
+
+      const matchEnd = match.index + match[0].length;
+      let wsEnd = matchEnd;
+      while (wsEnd < line.length && (line[wsEnd] === " " || line[wsEnd] === "\t")) wsEnd += 1;
+      const trailingVal = rawVal.endsWith(")") && match[0][0] === "," && parsed.kind === "token"
+        ? rawVal.slice(0, -1)
+        : rawVal;
+      const closedByParen = trailingVal !== rawVal;
+      const isCommentStart = wsEnd > matchEnd && line[wsEnd] === "#";
+      const endsCleanly = closedByParen || wsEnd === line.length || INLINE_VALUE_END_CHARS.has(line[wsEnd]) || isCommentStart;
+
+      // 1. Exact case-sensitive Markdown doc type word covering the whole value up to delimiter.
+      if (parsed.kind === "token" && endsCleanly && MD_DOC_TYPE_WORDS.has(trailingVal)) {
+        continue;
+      }
+
+      // 2. Strict placeholder-shaped <...> covering the whole value up to delimiter.
+      const placeholderCandidate = parsed.kind === "token" ? trailingVal : parsed.value;
+      if ((parsed.kind === "token" || parsed.kind === "quoted") && endsCleanly && ANGLE_PLACEHOLDER_RE.test(placeholderCandidate)) {
+        continue;
+      }
+
+      // 3. Unquoted comma-separated Markdown prose description outside braces.
+      if (match[0][0] === "," && parsed.kind === "token" && !closedByParen && braceDepth === 0) {
+        if (!hasUnmatchedCloseAhead(matchEnd)) {
+          let clauseEnd = matchEnd;
+          while (clauseEnd < line.length) {
+            const ch = line[clauseEnd];
+            if (ch === "," || ch === "{" || ch === "}") break;
+            clauseEnd += 1;
+          }
+          const words = `${rawVal}${line.slice(matchEnd, clauseEnd)}`.trim().split(/\s+/).filter(Boolean);
+          if (
+            words.length >= 2 &&
+            MD_PROSE_LEAD_WORDS.has(words[0].toLowerCase()) &&
+            words.every(word => MD_PROSE_WORD_RE.test(word))
+          ) {
+            continue;
+          }
+        }
+      }
+
       if (parsed.kind === "quoted" || parsed.kind === "token") {
         refuse("skill_secret_leak_detected", `${rel}:${sanitizeKeyForDetail(match[2])}`);
       }
@@ -400,13 +529,15 @@ export function validateSkillSourceDirectory(sourceDir) {
   }
 
   for (const [rel, bytes] of files.entries()) {
-    const isJson = rel.toLowerCase().endsWith(".json");
+    const lowerRel = rel.toLowerCase();
+    const isJson = lowerRel.endsWith(".json");
+    const isMarkdown = lowerRel.endsWith(".md") || lowerRel.endsWith(".markdown");
     const text = decodeStrictUtf8(
       bytes,
       isJson ? "skill_fixture_invalid" : "skill_source_file_invalid",
       rel,
     );
-    checkSecretText(text, rel, { isJson });
+    checkSecretText(text, rel, { isJson, isMarkdown });
     if (isJson && rel !== SKILL_MANIFEST_RELATIVE_PATH) {
       let parsed;
       try {
