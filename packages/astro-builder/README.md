@@ -24,7 +24,7 @@ project:
 
 | Key | Meaning |
 | --- | --- |
-| `endpoint` | the Site's MCP URL. It must be https; plain http is accepted only for localhost. |
+| `endpoint` | the Site's MCP URL. It must be https; plain http is accepted only for localhost. It may not hold a user name, a password or a `#fragment`. |
 | `siteId` | the Site's id. The Application Password is bound to this Site. |
 | `locale` | default locale for entries that do not set one. |
 | `contentDir` | the collection's folder, inside the project. Default `src/content/posts`. |
@@ -38,7 +38,7 @@ printed or written anywhere.
 ## Entries
 
 Every `.md` file under `contentDir` is an entry; names starting with `_` or
-`.` are skipped. Frontmatter:
+`.` are skipped. An entry must be UTF-8 and at most 1 MiB. Frontmatter:
 
 ```markdown
 ---
@@ -55,8 +55,12 @@ The body, in Markdown.
   written: `human`, `ai_assisted`, `ai_generated` or `unknown`. WebpageX
   records it with every revision, so the builder will not guess it.
 - `slug` defaults to the file's path, such as `blog/first.md` to `blog-first`.
-- `excerpt` (or Astro's usual `description`), `locale`, `postType`,
-  `categoryIds`, `tagIds` and `draft` are optional.
+- `excerpt` (or Astro's usual `description`, but not both), `locale`,
+  `postType`, `categoryIds`, `tagIds` and `draft` are optional.
+- Frontmatter is a small part of YAML: one `key: value` per line, with plain,
+  single- or double-quoted text, numbers, `true`/`false` and one-line
+  `[a, b]` lists. Quote a value that starts with `|`, `>`, `&`, `*`, `!`, `%`,
+  `@`, `` ` `` or `{`, and put comments after a list's closing `]`.
 - Any other key, such as `pubDate` or `heroImage`, is not sent, and `check`
   lists it.
 
@@ -77,7 +81,14 @@ changed, including:
   bulleted list nested in a numbered one (or the other way round);
 - code fences with anything after the language, such as `title="..."`;
 - `Title` underlined with `---` or `===` (use `##`), and HTML entities other
-  than the common ones.
+  than the common ones;
+- a heading, fence or quote indented one to three spaces under a paragraph
+  line, and anything but text inside a quote;
+- more than 65536 characters of text in one block.
+
+Spaces around a line break inside a paragraph are dropped, as Markdown
+renders them. Entries pushed by an earlier version with such spaces are saved
+once more on the next `push`.
 
 A `short-post` holds up to 8 paragraphs and has a shorter title and excerpt;
 pages and short posts have no categories or tags.
@@ -132,7 +143,14 @@ twice, and only then sends anything new for the entry. This holds even if you
 edited the entry in between. A refused password or an inactive Site leaves the
 request waiting for the next run. Only one run at a time can use a project:
 a second one is refused while `.wpx-astro/lock` belongs to a running process,
-and a lock left by a stopped run on the same machine is taken over.
+and a lock left by a stopped run on the same machine is taken over. Two runs
+that find the same stale lock cannot both take it, and a run removes the lock
+only while it is still its own. If a run is refused and none is running,
+delete the files the message names.
+
+`.wpx-astro` is made readable only by you, and the builder does not follow a
+symbolic link in place of `.wpx-astro`, `state.json`, the lock or the
+password file: it stops and asks you to remove the link.
 
 When a Post was edited in the Site after your last push, the next push or
 publish of that entry stops with exit code 6 rather than overwrite the edit.
@@ -148,7 +166,9 @@ npm test
 ```
 
 The tests run the CLI against an in-process fake of the Site's MCP endpoint
-(`test/fake-mcp-server.mjs`), written from the documented contract. The
-package has no dependencies.
+(`test/fake-mcp-server.mjs`), written from the documented contract.
+`test/fake-contract.test.mjs` checks the fake's answers against the shapes in
+core's output schemas, so change both if those schemas change. The package has
+no dependencies.
 
 Licensed under the Apache License, Version 2.0. See `LICENSE`.

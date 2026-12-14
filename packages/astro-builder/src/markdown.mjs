@@ -23,7 +23,7 @@ export class MarkdownError extends Error {
   }
 }
 
-const LIMITS = Object.freeze({ blocks: 256, inlineNodes: 128, listItems: 64, listChildren: 32, depth: 8, textValue: 4096, codeChars: 65536 });
+const LIMITS = Object.freeze({ blocks: 256, inlineNodes: 128, listItems: 64, listChildren: 32, depth: 8, textValue: 4096, codeChars: 65536, inlineChars: 65536 });
 
 // ---------------------------------------------------------------------------
 // Frontmatter: a small YAML subset (scalars, quoted strings, flow lists).
@@ -51,15 +51,22 @@ function parseQuoted(value, line) {
   if (end === -1) throw new MarkdownError(line, "unterminated quoted string in frontmatter");
   afterValue(value.slice(end + 1), line);
   if (value[0] === "'") return value.slice(1, end).replaceAll("''", "'");
+  let parsed;
   try {
-    return JSON.parse(value.slice(0, end + 1));
+    parsed = JSON.parse(value.slice(0, end + 1));
   } catch {
     throw new MarkdownError(line, "invalid double-quoted string in frontmatter");
   }
+  // "\uD800" alone is valid JSON but not text: the Site refuses it.
+  if (!parsed.isWellFormed()) throw new MarkdownError(line, "a \\u escape in frontmatter leaves half of a surrogate pair");
+  return parsed;
 }
 
-function parsePlain(value) {
+function parsePlain(value, line) {
   const plain = value.replace(/(?:^|\s+)#.*$/, "").trim();
+  // YAML would read these as a block scalar, an anchor, an alias, a tag, a
+  // flow map or a reserved indicator, not as the text they look like.
+  if (/^[|>&*!%@`{]/.test(plain)) throw new MarkdownError(line, `frontmatter value ${JSON.stringify(plain.slice(0, 40))} needs quotes; block scalars, anchors, tags and maps are not supported`);
   if (plain === "true") return true;
   if (plain === "false") return false;
   if (/^-?\d+$/.test(plain)) return Number(plain);
@@ -83,7 +90,8 @@ function parseScalar(raw, line) {
         i += end + 1;
       } else if (ch === "," || ch === "]") {
         const item = current.trim();
-        if (item !== "") items.push(item.startsWith('"') || item.startsWith("'") ? parseQuoted(item, line) : parsePlain(item));
+        if (/(?:^|\s)#/.test(item) && !item.startsWith('"') && !item.startsWith("'")) throw new MarkdownError(line, "a # comment inside a frontmatter list is not supported; put it after the closing ]");
+        if (item !== "") items.push(item.startsWith('"') || item.startsWith("'") ? parseQuoted(item, line) : parsePlain(item, line));
         else if (ch === "," || items.length > 0) throw new MarkdownError(line, "empty item in a frontmatter list");
         current = "";
         i += 1;
@@ -96,7 +104,7 @@ function parseScalar(raw, line) {
     afterValue(value.slice(i), line);
     return items;
   }
-  return parsePlain(value);
+  return parsePlain(value, line);
 }
 
 /** Splits `---` frontmatter from the body. Returns { data, body, bodyStartLine }. */
@@ -132,7 +140,8 @@ function normalizeHref(href, line) {
     throw new MarkdownError(line, `link target ${JSON.stringify(href)} must be an absolute http(s) URL`);
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new MarkdownError(line, `link target ${JSON.stringify(href)} must be http(s)`);
-  if (url.username || url.password) throw new MarkdownError(line, "link targets must not contain credentials");
+  // new URL drops an empty user part ("https://@host/"), so look at the authority itself.
+  if (url.username || url.password || /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*@/.test(href)) throw new MarkdownError(line, "link targets must not contain credentials");
   if (url.hash !== "" || href.endsWith("#")) throw new MarkdownError(line, `link target ${JSON.stringify(href)} has a #fragment, which WebpageX links cannot hold`);
   const normalized = url.href;
   if (normalized.length > 2048 || !/^[\x21-\x7e]+$/.test(normalized) || !SAFE_URI.test(normalized)) {
@@ -177,36 +186,99 @@ const MARKS = [
   ["_", "italic"],
 ];
 
+/** The length of the run of `ch` that starts at `at`. */
+function runLength(source, at, ch) {
+  let run = 0;
+  while (source[at + run] === ch) run += 1;
+  return run;
+}
+
+/** Where the run of `token`'s character at `at` (of length `run`) closes `token`, or -1. */
+function closesAt(at, run, token) {
+  if (run === token.length) return at;
+  if (run === 3) return at + 3 - token.length;
+  return -1;
+}
+
 /**
  * Finds where an emphasis run opened with `token` closes. A run of the same
  * character closes it only when its length fits: `*` closes on a single `*`
  * (or the last of `***`), `**` on a double (or the last two of `***`).
+ * Backslash escapes and code spans are skipped.
+ *
+ * `memo` keeps each walk linear on text full of delimiters that never close.
+ * Between `from` and the next backslash or backtick there are only plain
+ * characters and delimiter runs, so a scan that failed from `from` fails from
+ * any later start in that stretch too, except through the run the later start
+ * opens in; and from a backslash or backtick on, a scan always reads the text
+ * the same way, so its answer is kept by that position.
  */
-function findClose(source, from, token) {
+function findClose(source, from, token, memo) {
   const ch = token[0];
+  const failed = memo.failedStretch.get(token);
+  if (failed && from >= failed.from && from < failed.to) {
+    if (source[from] === ch) return closesAt(from, runLength(source, from, ch), token);
+    return -1;
+  }
   let j = from;
+  // Plain stretch up to the first backslash or backtick.
+  while (j < source.length && source[j] !== "\\" && source[j] !== "`") {
+    if (source[j] !== ch) {
+      j += 1;
+      continue;
+    }
+    const run = runLength(source, j, ch);
+    const close = closesAt(j, run, token);
+    if (close !== -1) return close;
+    j += run;
+  }
+  const answer = scanFrom(source, j, token, memo);
+  if (answer === -1) memo.failedStretch.set(token, { from, to: j });
+  return answer;
+}
+
+/** findClose from a backslash, a backtick or the end of the text, remembered by position. */
+function scanFrom(source, start, token, memo) {
+  let known = memo.fromSpecial.get(token);
+  if (!known) {
+    known = new Map();
+    memo.fromSpecial.set(token, known);
+  }
+  if (known.has(start)) return known.get(start);
+  const ch = token[0];
+  const visited = [];
+  let j = start;
+  let answer = -1;
   while (j < source.length) {
+    if (source[j] === "\\" || source[j] === "`") {
+      if (known.has(j)) {
+        answer = known.get(j);
+        break;
+      }
+      visited.push(j);
+    }
     if (source[j] === "\\") {
       j += 2;
       continue;
     }
     if (source[j] === "`") {
-      const fence = /^`+/.exec(source.slice(j))[0];
-      const end = source.indexOf(fence, j + fence.length);
-      j = end === -1 ? j + fence.length : end + fence.length;
+      const fence = runLength(source, j, "`");
+      const end = source.indexOf("`".repeat(fence), j + fence);
+      j = end === -1 ? j + fence : end + fence;
       continue;
     }
     if (source[j] !== ch) {
       j += 1;
       continue;
     }
-    let run = 1;
-    while (source[j + run] === ch) run += 1;
-    if (run === token.length) return j;
-    if (run === 3) return j + 3 - token.length;
+    const run = runLength(source, j, ch);
+    answer = closesAt(j, run, token);
+    if (answer !== -1) break;
     j += run;
   }
-  return -1;
+  for (const position of visited) known.set(position, answer);
+  known.set(start, answer);
+  return answer;
 }
 
 /** Parses one paragraph's text (lines joined with \n) into inline nodes. */
@@ -231,7 +303,10 @@ export function parseInline(text, line) {
     }
   };
 
+  if (text.length > LIMITS.inlineChars) throw new MarkdownError(line, `one block's text is limited to ${LIMITS.inlineChars} characters`);
+
   const walk = (source, marks) => {
+    const memo = { failedStretch: new Map(), fromSpecial: new Map() };
     let buffer = "";
     let i = 0;
     const flush = () => {
@@ -244,11 +319,14 @@ export function parseInline(text, line) {
         flush();
         nodes.push({ type: "hard-break" });
         i += rest.startsWith("\\") ? 2 : /^ +\n/.exec(rest)[0].length;
+        while (source[i] === " " || source[i] === "\t") i += 1;
         continue;
       }
       if (source[i] === "\n") {
-        buffer += " ";
+        // A soft line break: the spaces around it are not part of the text.
+        buffer = `${buffer.replace(/[ \t]+$/, "")} `;
         i += 1;
+        while (source[i] === " " || source[i] === "\t") i += 1;
         continue;
       }
       if (source[i] === "\\" && i + 1 < source.length && /[!-/:-@[-`{-~]/.test(source[i + 1])) {
@@ -303,7 +381,7 @@ export function parseInline(text, line) {
       const mark = MARKS.find(([token]) => rest.startsWith(token));
       if (mark) {
         const [token, name] = mark;
-        const close = findClose(source, i + token.length, token);
+        const close = findClose(source, i + token.length, token, memo);
         const inner = close === -1 ? "" : source.slice(i + token.length, close);
         const wordInside = token.startsWith("_") && /\w/.test(source[i - 1] ?? "");
         if (close !== -1 && inner.trim() !== "" && !/^\s/.test(inner) && !/\s$/.test(inner) && !wordInside) {
@@ -328,7 +406,9 @@ export function parseInline(text, line) {
   if (first.type === "text") first.value = first.value.replace(/^\s+/, "");
   const last = nodes.at(-1);
   if (last.type === "text") last.value = last.value.replace(/\s+$/, "");
-  return nodes.filter(node => node.type !== "text" || node.value !== "");
+  const kept = nodes.filter(node => node.type !== "text" || node.value !== "");
+  if (kept.length === 0 || kept.every(node => node.type === "hard-break")) throw new MarkdownError(line, "empty text");
+  return kept;
 }
 
 // ---------------------------------------------------------------------------
@@ -439,7 +519,10 @@ export function compileMarkdown(markdown, { firstLine = 1 } = {}) {
     const fence = FENCE.exec(text);
     if (!fence && /^(?:`{3,}|~{3,})/.test(text)) throw new MarkdownError(line, "a code fence may name one language and nothing else");
     if (fence) {
-      const close = lines.findIndex((candidate, index) => index > i && candidate.trim().startsWith(fence[1][0].repeat(fence[1].length)) && /^[`~]+$/.test(candidate.trim()));
+      // Closed by a run of the same character, at least as long, indented at
+      // most three spaces and followed by nothing but spaces.
+      const closing = new RegExp(`^ {0,3}${fence[1][0] === "`" ? "`" : "~"}{${fence[1].length},}[ \\t]*$`);
+      const close = lines.findIndex((candidate, index) => index > i && closing.test(candidate));
       if (close === -1) throw new MarkdownError(line, "unclosed code fence");
       const code = lines.slice(i + 1, close).join("\n");
       if (code.length > LIMITS.codeChars) throw new MarkdownError(line, `code blocks are limited to ${LIMITS.codeChars} characters`);
@@ -479,7 +562,10 @@ export function compileMarkdown(markdown, { firstLine = 1 } = {}) {
         i += 1;
       }
       if (i < lines.length && !isBlank(lines[i])) throw new MarkdownError(firstLine + i, "every line of a quote must start with >; leave a blank line after it");
-      if (quoted.some(q => q.startsWith(">") || startsBlock(q))) throw new MarkdownError(line, "quotes may hold only text");
+      const startsParagraph = index => index === 0 || isBlank(quoted[index - 1]);
+      if (quoted.some((q, index) => startsBlock(q.trimStart()) || (startsParagraph(index) && /^(?: {4,}|\t)\S/.test(q)))) {
+        throw new MarkdownError(line, "quotes may hold only text");
+      }
       const parts = quoted.join("\n").split(/\n\s*\n/);
       const block = { type: "core/quote", version: 1, content: parseInline(parts[0], line) };
       if (parts.length === 2 && /^(?:--|—)\s*/.test(parts[1])) block.citation = parseInline(parts[1].replace(/^(?:--|—)\s*/, ""), line);
@@ -488,7 +574,7 @@ export function compileMarkdown(markdown, { firstLine = 1 } = {}) {
       continue;
     }
     if (/^ {1,3}\S/.test(text) && !ITEM.test(text) && startsBlock(text.trimStart())) {
-      throw new MarkdownError(line, "remove the spaces before this heading, fence, rule or table");
+      throw new MarkdownError(line, "remove the spaces before this heading, fence, quote, rule or table");
     }
     const paragraph = [];
     while (i < lines.length && !isBlank(lines[i])) {
@@ -500,6 +586,11 @@ export function compileMarkdown(markdown, { firstLine = 1 } = {}) {
         const item = ITEM.exec(lines[i]);
         const numberedFromOther = item !== null && /\d/.test(item[2]) && Number.parseInt(item[2], 10) !== 1;
         if (startsBlock(lines[i]) && !numberedFromOther) break;
+        // A heading, fence or quote indented one to three spaces would end the
+        // paragraph and start its block, so refuse it as at the top level.
+        if (!numberedFromOther && /^ {1,3}\S/.test(lines[i]) && startsBlock(lines[i].trimStart())) {
+          throw new MarkdownError(firstLine + i, "remove the spaces before this heading, fence, quote, rule or table");
+        }
       }
       paragraph.push(lines[i]);
       i += 1;

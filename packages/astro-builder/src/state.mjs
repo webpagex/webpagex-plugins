@@ -8,8 +8,13 @@
 // with the same key, so the Site replays its answer instead of acting twice,
 // and only then sends anything new for the entry. A lock file keeps two runs
 // from writing the state at once.
+//
+// Nothing here follows a symbolic link: .wpx-astro, state.json and the lock
+// must be a real directory and real files, so a link planted in the project
+// cannot make a run write somewhere else.
 
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
 
@@ -30,6 +35,47 @@ export function statePath(projectDir) {
   return path.join(projectDir, ".wpx-astro", "state.json");
 }
 
+/** lstat that answers null for a path that does not exist. */
+function lstatOrNull(target) {
+  try {
+    return lstatSync(target);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new StateError(`cannot read ${target}: ${error.message}`);
+  }
+}
+
+/** Refuses a path that exists but is a symbolic link or not a regular file. */
+function checkRegularFile(target) {
+  const stat = lstatOrNull(target);
+  if (stat && (stat.isSymbolicLink() || !stat.isFile())) throw new StateError(`${target} is not a regular file; remove it`);
+  return stat;
+}
+
+/** Makes <project>/.wpx-astro (mode 700) if needed, and refuses one that is a link or not a directory. */
+function stateDirectory(projectDir) {
+  const directory = path.join(projectDir, ".wpx-astro");
+  const stat = lstatOrNull(directory);
+  if (stat === null) {
+    try {
+      mkdirSync(directory, { mode: 0o700 });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw new StateError(`cannot create ${directory}: ${error.message}`);
+    }
+  }
+  const made = lstatSync(directory);
+  if (made.isSymbolicLink() || !made.isDirectory()) throw new StateError(`${directory} is not a directory; remove it`);
+  // A directory an earlier version made with the default mode is narrowed too.
+  if (process.platform !== "win32" && (made.mode & 0o077) !== 0 && made.uid === process.getuid?.()) {
+    try {
+      chmodSync(directory, 0o700);
+    } catch {
+      // Leave it; the files inside are still 600.
+    }
+  }
+  return directory;
+}
+
 function checkRecord(file, record) {
   const bad = message => new StateError(`state entry ${JSON.stringify(file)} ${message}; delete .wpx-astro/state.json only if you mean to create every Post again`);
   if (record === null || typeof record !== "object" || Array.isArray(record)) throw bad("is not an object");
@@ -45,6 +91,9 @@ function checkRecord(file, record) {
  */
 export function loadState(projectDir, { origin, siteId }) {
   const file = statePath(projectDir);
+  const directory = lstatOrNull(path.dirname(file));
+  if (directory && (directory.isSymbolicLink() || !directory.isDirectory())) throw new StateError(`${path.dirname(file)} is not a directory; remove it`);
+  checkRegularFile(file);
   let text;
   try {
     text = readFileSync(file, "utf8");
@@ -75,7 +124,10 @@ export function loadState(projectDir, { origin, siteId }) {
     for (const [name, entry] of Object.entries(state.pending)) {
       const args = entry?.args;
       if (!TOOLS.has(entry?.tool) || !KEY.test(entry.idempotencyKey ?? "") || !DIGEST.test(entry.digest ?? "")
-        || typeof entry.postType !== "string" || args === null || typeof args !== "object" || Array.isArray(args) || args.siteId !== siteId) {
+        || typeof entry.postType !== "string" || args === null || typeof args !== "object" || Array.isArray(args) || args.siteId !== siteId
+        || (entry.tool === "core__save_post" && !UUIDV7.test(args.postId ?? ""))
+        || (entry.tool !== "core__create_post" && args.postId !== undefined && !UUIDV7.test(args.postId))
+        || (args.postId !== undefined && (!Number.isInteger(args.expectedVersion) || args.expectedVersion < 1))) {
         throw new StateError(`${file} has an invalid pending entry for ${JSON.stringify(name)}`);
       }
       pending[name] = entry;
@@ -85,20 +137,27 @@ export function loadState(projectDir, { origin, siteId }) {
 }
 
 export function saveState(projectDir, state) {
-  const file = statePath(projectDir);
-  mkdirSync(path.dirname(file), { recursive: true });
+  const file = path.join(stateDirectory(projectDir), "state.json");
+  checkRegularFile(file);
   const sorted = map => Object.fromEntries(Object.keys(map).sort().map(name => [name, map[name]]));
-  const temporary = `${file}.${process.pid}.tmp`;
+  // A fresh random name opened with "wx" never follows or truncates a file that is already there.
+  const temporary = `${file}.${randomUUID()}.tmp`;
   const document = { format: state.format, origin: state.origin, siteId: state.siteId, posts: sorted(state.posts) };
   if (Object.keys(state.pending).length > 0) document.pending = sorted(state.pending);
-  const handle = openSync(temporary, "w", 0o600);
+  let written = false;
   try {
-    writeSync(handle, `${JSON.stringify(document, null, 2)}\n`);
-    fsyncSync(handle);
+    const handle = openSync(temporary, "wx", 0o600);
+    try {
+      writeSync(handle, `${JSON.stringify(document, null, 2)}\n`);
+      fsyncSync(handle);
+    } finally {
+      closeSync(handle);
+    }
+    renameSync(temporary, file);
+    written = true;
   } finally {
-    closeSync(handle);
+    if (!written) rmSync(temporary, { force: true });
   }
-  renameSync(temporary, file);
   try {
     const directory = openSync(path.dirname(file), "r");
     try {
@@ -111,39 +170,98 @@ export function saveState(projectDir, state) {
   }
 }
 
-/** Takes the project's lock, or refuses if another live run holds it. Returns the release function. */
+/**
+ * Takes the project's lock, or refuses if another live run holds it. Returns
+ * the release function, which removes the lock only while it is still this
+ * run's own file.
+ *
+ * A lock left by a run on this machine whose process is gone is taken over,
+ * but only under a second, short-lived lock (lock.takeover), and only after
+ * reading the lock again there: two runs that both find the same stale lock
+ * cannot both remove it, and neither can remove a lock that a live run has
+ * just taken.
+ */
 export function acquireLock(projectDir) {
-  const file = path.join(projectDir, ".wpx-astro", "lock");
-  mkdirSync(path.dirname(file), { recursive: true });
-  const owner = `${process.pid}@${hostname()}`;
+  const directory = stateDirectory(projectDir);
+  const file = path.join(directory, "lock");
+  const owner = `${process.pid}@${hostname()} ${randomUUID()}`;
+  const guard = path.join(directory, "lock.takeover");
+  const busy = () => new StateError(`another wpx-astro run is using this project; if none is, delete ${file}${lstatOrNull(guard) ? ` and ${guard}` : ""}`);
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let handle;
-    try {
-      handle = openSync(file, "wx");
-    } catch (error) {
-      if (error.code !== "EEXIST") throw new StateError(`cannot create ${file}: ${error.message}`);
-      if (attempt === 0 && lockIsStale(file)) {
-        rmSync(file, { force: true });
-        continue;
-      }
-      throw new StateError(`another wpx-astro run is using this project; if none is, delete ${file}`);
+    const held = createExclusive(file, owner);
+    if (held) {
+      return () => {
+        try {
+          if (sameFile(file, held) && readLock(file) === owner) unlinkSync(file);
+        } catch {
+          // Releasing must not hide the run's own error; a lock left behind
+          // is reported, with its path, by the next run.
+        }
+      };
     }
-    writeSync(handle, `${owner}\n`);
-    closeSync(handle);
-    return () => rmSync(file, { force: true });
+    if (attempt > 0 || !takeOverStaleLock(directory, file)) throw busy();
   }
-  throw new StateError(`cannot take ${file}`);
+  throw busy();
 }
 
-/** A lock left by a run on this machine whose process is gone. */
-function lockIsStale(file) {
-  let text;
+/** Creates `file` with `text` unless something is already there; answers its dev and ino, or null. */
+function createExclusive(file, text) {
+  let handle;
   try {
-    text = readFileSync(file, "utf8").trim();
-  } catch {
-    return false;
+    handle = openSync(file, "wx", 0o600);
+  } catch (error) {
+    if (error.code === "EEXIST") return null;
+    throw new StateError(`cannot create ${file}: ${error.message}`);
   }
-  const match = /^(\d+)@(.+)$/.exec(text);
+  try {
+    writeSync(handle, `${text}\n`);
+    fsyncSync(handle);
+    const { dev, ino } = fstatSync(handle);
+    return { dev, ino };
+  } finally {
+    closeSync(handle);
+  }
+}
+
+function sameFile(file, identity) {
+  const stat = lstatOrNull(file);
+  return stat !== null && stat.isFile() && !stat.isSymbolicLink() && stat.dev === identity.dev && stat.ino === identity.ino;
+}
+
+/** The lock's text, or null when it is gone, not a regular file or unreadable. */
+function readLock(file) {
+  try {
+    const stat = lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    return readFileSync(file, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
+/** Removes `file` if it is a stale lock, while holding lock.takeover. Answers whether it did. */
+function takeOverStaleLock(directory, file) {
+  const guard = path.join(directory, "lock.takeover");
+  const held = createExclusive(guard, `${process.pid}@${hostname()} ${randomUUID()}`);
+  if (!held) return false;
+  try {
+    const stat = lstatOrNull(file);
+    if (stat === null) return true;
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new StateError(`${file} is not a regular file; remove it`);
+    if (!lockIsStale(readLock(file))) return false;
+    // Still the same stale file: nobody can replace it while we hold the guard,
+    // because taking it over needs the guard and creating it needs it gone.
+    if (!sameFile(file, stat)) return false;
+    unlinkSync(file);
+    return true;
+  } finally {
+    if (sameFile(guard, held)) unlinkSync(guard);
+  }
+}
+
+/** A lock written by a run on this machine whose process is gone. */
+function lockIsStale(text) {
+  const match = /^(\d+)@(\S+)(?: [0-9a-f-]{36})?$/.exec(text ?? "");
   if (!match || match[2] !== hostname()) return false;
   try {
     process.kill(Number(match[1]), 0);

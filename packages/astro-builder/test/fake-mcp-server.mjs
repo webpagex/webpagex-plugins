@@ -24,6 +24,16 @@ function toolResult(value, isError = false) {
   return { content: [{ type: "text", text: JSON.stringify(value) }], structuredContent: value, ...(isError ? { isError: true } : {}) };
 }
 
+// Resource links as core writes them: webpagex://sites/<site>/...
+const siteUri = siteId => `webpagex://sites/${siteId}`;
+const postUri = (siteId, postId) => `${siteUri(siteId)}/posts/${postId}`;
+
+// The fields of a save that change the stored Post, as core compares them.
+const mutable = args => ({ body: args.body, slug: args.slug, locale: args.locale, categoryIds: args.categoryIds ?? [], tagIds: args.tagIds ?? [] });
+
+// Admission errors (core's makeToolError) use "no_retry" or "retry_after_delay";
+// outcome_unconfirmed uses "reconcile_first". Domain errors use the error
+// schema's enum: do_not_retry, retry_same_input, retry_after_refresh, reconcile_first.
 function admissionError(code, message, retryDisposition = "no_retry") {
   return { content: [{ type: "text", text: JSON.stringify({ resultType: "failed", code, message, retryDisposition }) }], isError: true };
 }
@@ -55,20 +65,26 @@ export async function startFakeSite(hooks = {}) {
     if (name === "core__create_post") {
       const postId = uuid();
       posts.set(postId, { version: 1, args, status: "draft" });
-      result = toolResult({ resultType: "completed", correlationId: uuid(), postId, version: 1, links: [{ uri: `webpagex://posts/${postId}` }] });
+      result = toolResult({
+        resultType: "completed",
+        correlationId: uuid(),
+        postId,
+        version: 1,
+        links: [{ rel: "self", uri: postUri(args.siteId, postId) }, { rel: "post-type", uri: `${siteUri(args.siteId)}/post-types/${args.postType}` }],
+      });
     } else if (name === "core__save_post" || (name === "core__publish_post" && args.postId)) {
       const post = posts.get(args.postId);
       if (!post) return toolResult({ resultType: "failed", correlationId: uuid(), error: { code: "post_not_found", message: "The Post was not found.", retryDisposition: "do_not_retry" } }, true);
       if (post.version !== args.expectedVersion) {
         return toolResult({ resultType: "conflict", correlationId: uuid(), error: { code: "version_conflict", message: "the Post has a newer version", retryDisposition: "retry_after_refresh" } }, true);
       }
-      const changed = digest(post.args.body) !== digest(args.body) || post.args.slug !== args.slug;
+      const changed = digest(mutable(post.args)) !== digest(mutable(args));
       if (changed) {
         post.version += 1;
         post.args = { ...post.args, ...args };
       }
       if (name === "core__save_post") {
-        result = toolResult({ resultType: "completed", correlationId: uuid(), post: { disposition: changed ? "updated" : "unchanged", postId: args.postId, version: post.version }, links: {} });
+        result = toolResult({ resultType: "completed", correlationId: uuid(), post: { disposition: changed ? "updated" : "unchanged", postId: args.postId, version: post.version }, links: { self: postUri(args.siteId, args.postId) } });
       } else {
         result = publishResult(args.postId, post, changed, hooks.publication);
       }
@@ -84,22 +100,42 @@ export async function startFakeSite(hooks = {}) {
     return result;
   };
 
-  const publishResult = (postId, post, changed, publication = () => ({ disposition: "allow", intendedPublicationId: uuid(), workflowRunId: uuid() })) => {
+  // A publish answers with a candidate snapshot when policy denies it, and
+  // with the Revision it made (or reused) otherwise, as core's output schema says.
+  const publishResult = (postId, post, changed, publication = () => ({ disposition: "allow" })) => {
     const decision = publication(postId, post);
-    if (decision.disposition === "allow") post.status = "publish";
+    const digestRef = { profile: "x", algorithm: "sha-256", digest: "A".repeat(43) };
+    const siteId = post.args.siteId;
+    let snapshot;
+    let fullDecision;
+    const links = { site: siteUri(siteId), post: postUri(siteId, postId) };
+    if (decision.disposition === "deny") {
+      snapshot = { kind: "candidate", publicContentDigest: digestRef, evidenceDigest: digestRef, targetId: postId };
+      fullDecision = { policyDecisionId: uuid(), ...decision };
+    } else {
+      const reused = !changed && post.revision !== undefined;
+      if (!reused) post.revision = { revisionId: uuid(), revisionNumber: (post.revision?.revisionNumber ?? 0) + 1 };
+      const revision = { ...post.revision, snapshotDisposition: reused ? "reused" : "created" };
+      snapshot = { kind: "revision", ...revision, publicContentDigest: digestRef, evidenceDigest: digestRef, targetId: postId };
+      const ids = decision.disposition === "allow" ? { intendedPublicationId: uuid() } : { approvalRequestId: uuid() };
+      fullDecision = { ...revision, ...ids, workflowRunId: uuid(), policyDecisionId: uuid(), ...decision };
+      links.revision = `${postUri(siteId, postId)}/revisions/${revision.revisionId}`;
+      if (decision.disposition === "allow") post.status = "publish";
+    }
     return toolResult({
       resultType: "completed",
       correlationId: uuid(),
       result: {
         postId,
         version: post.version,
-        slug: post.args.slug,
+        // Core makes a slug when the request names none.
+        slug: post.args.slug ?? `post-${postId.slice(-6)}`,
         locale: post.args.locale,
         saveDisposition: changed ? "updated" : "unchanged",
-        snapshot: { kind: "candidate", publicContentDigest: { profile: "x", algorithm: "sha-256", digest: "A".repeat(43) }, evidenceDigest: { profile: "x", algorithm: "sha-256", digest: "A".repeat(43) }, targetId: postId },
-        publication: decision,
+        snapshot,
+        publication: fullDecision,
       },
-      links: {},
+      links,
     });
   };
 

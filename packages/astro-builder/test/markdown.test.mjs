@@ -239,3 +239,106 @@ describe("post", () => {
     test(`refuses ${name}`, () => assert.throws(() => buildPost("a.md", change(source), name === "no locale" || name === "a bad locale" ? {} : { locale: "en" }), expected));
   }
 });
+
+describe("review round 3", () => {
+  test("a lone surrogate escape in a double-quoted frontmatter string is refused; a whole pair is kept", () => {
+    assert.throws(() => splitFrontmatter('---\ntitle: "\\uD800"\n---\n'), /line 2: .*half of a surrogate pair/);
+    assert.throws(() => splitFrontmatter('---\ntitle: "a\\uDC00b"\n---\n'), /half of a surrogate pair/);
+    assert.equal(splitFrontmatter('---\ntitle: "\\uD83D\\uDE00"\n---\n').data.title, "\u{1F600}");
+  });
+
+  test("a fence closes only on a run of its own character, at least as long, indented at most three spaces", () => {
+    assert.deepEqual(blocks("```js\na\n~~~\nb\n```\n"), [{ type: "core/code", version: 1, code: "a\n~~~\nb", language: "js" }]);
+    assert.deepEqual(blocks("````\na\n```\nb\n````\n"), [{ type: "core/code", version: 1, code: "a\n```\nb" }]);
+    assert.deepEqual(blocks("```\na\n    ```\nb\n   ```  \n"), [{ type: "core/code", version: 1, code: "a\n    ```\nb" }]);
+    assert.deepEqual(blocks("~~~\na\n```~\n~~~~\n"), [{ type: "core/code", version: 1, code: "a\n```~" }]);
+    assert.throws(() => blocks("```\na\n``` x\n"), /unclosed code fence/);
+  });
+
+  for (const [name, source] of [
+    ["a heading indented inside a quote", ">  ## Heading\n"],
+    ["a nested quote indented inside a quote", ">  > nested\n"],
+    ["a fence indented inside a quote", ">  ```js\n> x\n>  ```\n"],
+    ["indented code inside a quote", ">     code\n"],
+    ["a list inside a quote", "> - item\n"],
+  ]) {
+    test(`refuses ${name}`, () => assert.throws(() => blocks(source), /quotes may hold only text/));
+  }
+
+  test("a deeply indented line inside a quote paragraph stays text, as Markdown reads it", () => {
+    assert.deepEqual(blocks("> first\n>     second\n"), [{ type: "core/quote", version: 1, content: [text("first second")] }]);
+  });
+
+  for (const [name, source] of [
+    ["a heading", "First line\n  ## Indented heading\n"],
+    ["a fence", "First line\n ```\nx\n```\n"],
+    ["a quote", "First line\n   > quoted\n"],
+  ]) {
+    test(`refuses ${name} indented one to three spaces under a paragraph line`, () => {
+      assert.throws(() => blocks(source), /line 2: remove the spaces before this heading, fence, quote, rule or table/);
+    });
+  }
+
+  test("a line indented four spaces under a paragraph line stays text", () => {
+    assert.deepEqual(blocks("First line\n    ## not a heading\n"), [{ type: "core/paragraph", version: 1, content: [text("First line ## not a heading")] }]);
+  });
+
+  test("emphasis that never closes costs linear time, and a block's text has a size limit", () => {
+    const started = Date.now();
+    assert.equal(parseInline("**** a ".repeat(5000), 1).map(node => node.value).join("").length, 34999);
+    parseInline("**a ".repeat(8000), 1);
+    parseInline("\\* _ ".repeat(6000), 1);
+    assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+    assert.throws(() => parseInline("a".repeat(65537), 1), /limited to 65536 characters/);
+  });
+
+  for (const [name, value] of [["a block scalar", "|"], ["a folded scalar", ">"], ["an anchor", "&a x"], ["an alias", "*a"], ["a tag", "!x y"], ["a flow map", "{a: 1}"], ["a reserved indicator", "@x"]]) {
+    test(`refuses ${name} as a frontmatter value`, () => assert.throws(() => splitFrontmatter(`---\nexcerpt: ${value}\n---\n`), /needs quotes/));
+  }
+
+  test("a quoted value that starts with an indicator is fine", () => {
+    assert.equal(splitFrontmatter('---\nexcerpt: "> quoted"\n---\n').data.excerpt, "> quoted");
+  });
+
+  test("refuses a # comment inside a frontmatter list", () => {
+    assert.throws(() => splitFrontmatter("---\ntags: [a # note, b]\n---\n"), /# comment inside a frontmatter list/);
+    assert.deepEqual(splitFrontmatter("---\ntags: [a#b, \"c # d\"]\n---\n").data.tags, ["a#b", "c # d"]);
+  });
+
+  test("refuses a link whose authority has an empty user part", () => {
+    assert.throws(() => parseInline("[x](https://@example.com/)", 1), /must not contain credentials/);
+  });
+
+  test("a quote that holds only spaces is empty text", () => {
+    assert.throws(() => blocks(">   \n"), /empty text/);
+  });
+
+  test("a post may set excerpt or description, not both", () => {
+    assert.throws(() => buildPost("a.md", "---\ntitle: A\ngeneration: human\nexcerpt: x\ndescription: y\n---\nText\n", { locale: "en" }), /set excerpt or description, not both/);
+    assert.equal(buildPost("a.md", "---\ntitle: A\ngeneration: human\ndescription: y\n---\nText\n", { locale: "en" }).content.excerpt, "y");
+  });
+
+  test("a wrapped line that starts with a year stays text, even indented", () => {
+    assert.deepEqual(blocks("We moved in\n 2024. Then it rained.\n"), [{ type: "core/paragraph", version: 1, content: [text("We moved in 2024. Then it rained.")] }]);
+  });
+
+  test("spaces around a soft line break, and after a hard break, are dropped", () => {
+    assert.deepEqual(parseInline("a  \t\n   b", 1), [text("a b")]);
+    assert.deepEqual(parseInline("a \nb", 1), [text("a b")]);
+    assert.deepEqual(parseInline("a  \n   b", 1), [text("a"), { type: "hard-break" }, text("b")]);
+    assert.deepEqual(parseInline("a\\\n  b", 1), [text("a"), { type: "hard-break" }, text("b")]);
+  });
+
+  for (const [source, expected] of [
+    // A run of three closes a double at its last two characters.
+    ["**a***b", [text("a*", { bold: true }), text("b")]],
+    ["*a**b*", [text("a**b", { italic: true })]],
+    ["_a__\\_b_", [text("a___b", { italic: true })]],
+    ["***a***", [text("a", { bold: true, italic: true })]],
+    ["**a *b* c**", [text("a ", { bold: true }), text("b", { bold: true, italic: true }), text(" c", { bold: true })]],
+    ["*a `*` b*", [text("a ", { italic: true }), text("*", { italic: true, code: true }), text(" b", { italic: true })]],
+    ["**** a **x**", [text("**** a "), text("x", { bold: true })]],
+  ]) {
+    test(`emphasis: ${JSON.stringify(source)}`, () => assert.deepEqual(parseInline(source, 1), expected));
+  }
+});

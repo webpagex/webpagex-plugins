@@ -10,9 +10,9 @@
 // requires-approval or deny; this tool reports the answer and never approves.
 
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { createMcpClient, McpError } from "./mcp-client.mjs";
+import { createMcpClient, endpointProblem, McpError } from "./mcp-client.mjs";
 import { buildPost, PostError } from "./post.mjs";
 import { acquireLock, loadState, saveState, StateError } from "./state.mjs";
 
@@ -65,7 +65,7 @@ function parseArgs(argv) {
 
 function inside(parent, child) {
   const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 function loadConfig(cwd, configOption) {
@@ -80,6 +80,8 @@ function loadConfig(cwd, configOption) {
   const unknown = Object.keys(config).filter(key => !CONFIG_KEYS.has(key));
   if (unknown.length > 0) throw new UsageError(`${file} has unknown keys: ${unknown.join(", ")}`);
   if (typeof config.endpoint !== "string") throw new UsageError(`${file} needs endpoint, the Site's MCP URL`);
+  const endpointError = endpointProblem(config.endpoint);
+  if (endpointError) throw new UsageError(`${file}: ${endpointError}`);
   if (typeof config.siteId !== "string" || !UUIDV7.test(config.siteId)) throw new UsageError(`${file} needs siteId, the Site's id`);
   const projectDir = path.dirname(file);
   const contentDir = path.resolve(projectDir, config.contentDir ?? "src/content/posts");
@@ -125,12 +127,30 @@ function listEntries(contentDir, projectDir) {
   return { root: realRoot, entries, problems };
 }
 
+const MAX_ENTRY_BYTES = 1024 * 1024;
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+/** An entry's text, refused when it is too large or not UTF-8. */
+function readEntry(root, name) {
+  const file = path.join(root, name);
+  const stat = lstatSync(file);
+  if (!stat.isFile()) throw new PostError(name, "is not a regular file");
+  if (stat.size > MAX_ENTRY_BYTES) throw new PostError(name, `is larger than ${MAX_ENTRY_BYTES} bytes`);
+  const bytes = readFileSync(file);
+  if (bytes.length > MAX_ENTRY_BYTES) throw new PostError(name, `is larger than ${MAX_ENTRY_BYTES} bytes`);
+  try {
+    return UTF8.decode(bytes);
+  } catch {
+    throw new PostError(name, "is not valid UTF-8");
+  }
+}
+
 function compileAll(config, out) {
   const { root, entries, problems } = listEntries(config.contentDir, config.projectDir);
   const posts = [];
   for (const name of entries) {
     try {
-      const post = buildPost(name, readFileSync(path.join(root, name), "utf8"), config.defaults);
+      const post = buildPost(name, readEntry(root, name), config.defaults);
       if (post.ignored.length > 0) out(`note: ${name}: frontmatter not sent: ${post.ignored.join(", ")}`);
       posts.push(post);
     } catch (error) {
@@ -152,10 +172,11 @@ function readPassword(options, env, cwd) {
     const file = path.resolve(cwd, options.passwordFile);
     let stat;
     try {
-      stat = statSync(file);
+      stat = lstatSync(file);
     } catch {
       throw new UsageError(`cannot read the password file ${file}`);
     }
+    if (stat.isSymbolicLink()) throw new UsageError(`${file} is a symbolic link; name the file itself`);
     if (!stat.isFile()) throw new UsageError(`${file} is not a file`);
     if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) throw new UsageError(`${file} can be read by other users; chmod 600 it`);
     return readFileSync(file, "utf8").replace(/\r?\n$/, "");
@@ -166,12 +187,12 @@ function readPassword(options, env, cwd) {
 }
 
 /** Server text made safe to print: no control or bidi characters, bounded length. */
-function clean(value) {
-  return String(value).replace(/[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]/g, "?").slice(0, 300);
+function clean(value, max = 300) {
+  return String(value).replace(/[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]/g, "?").slice(0, max);
 }
 
 function describeError(error) {
-  const hint = error.retryDisposition === "retry_same_input" || error.code === "outcome_unconfirmed"
+  const hint = ["retry_same_input", "reconcile_first"].includes(error.retryDisposition) || error.code === "outcome_unconfirmed"
     ? " (running the same command again is safe)"
     : "";
   return `${clean(error.code)}: ${clean(error.message)}${hint}`;
@@ -207,7 +228,8 @@ async function runRemote(command, options, config, posts, io) {
         const post = byName.get(key);
         if (!post) throw new UsageError(`${name} is not an entry of the content directory`);
         if (post.draft) throw new UsageError(`${name} is marked draft: true`);
-        selected.push(post);
+        // Naming the same entry twice publishes it once.
+        if (!selected.includes(post)) selected.push(post);
       }
     }
   }
@@ -301,7 +323,7 @@ async function runRemote(command, options, config, posts, io) {
         if (publication.disposition === "allow") io.out(`publishing ${file} -> ${clean(outcome.slug)}`);
         else if (publication.disposition === "requires-approval") io.out(`waiting for approval ${file}: a person must approve it in the Site`);
         else {
-          const reasons = Array.isArray(publication.reasonCodes) && publication.reasonCodes.length > 0 ? publication.reasonCodes.map(clean).join(", ") : "no reason given";
+          const reasons = Array.isArray(publication.reasonCodes) && publication.reasonCodes.length > 0 ? publication.reasonCodes.map(code => clean(code)).join(", ") : "no reason given";
           io.err(`${file}: publishing was denied by the Site's policy: ${reasons}`);
           worsen(EXIT.failed);
         }
@@ -390,16 +412,16 @@ export async function main(argv, io) {
     return await runRemote(options.command, options, config, posts, io);
   } catch (error) {
     if (error instanceof UsageError) {
-      io.err(`wpx-astro: ${error.message}`);
+      io.err(`wpx-astro: ${clean(error.message, 2000)}`);
       if (/no command|unknown command|unknown option|needs a value|takes no files|either file names/.test(error.message)) io.err(USAGE.trimEnd());
       return EXIT.usage;
     }
     if (error instanceof StateError) {
-      io.err(`wpx-astro: ${error.message}`);
+      io.err(`wpx-astro: ${clean(error.message, 2000)}`);
       return EXIT.usage;
     }
     if (error instanceof McpError && error.kind === "config") {
-      io.err(`wpx-astro: ${error.message}`);
+      io.err(`wpx-astro: ${clean(error.message, 2000)}`);
       return EXIT.usage;
     }
     throw error;

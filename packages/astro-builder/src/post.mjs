@@ -93,6 +93,7 @@ export function buildPost(relativePath, source, defaults = {}) {
     throw new PostError(relativePath, `slug ${JSON.stringify(slug)} must be lowercase letters, digits and single hyphens (set slug: in frontmatter)`);
   }
 
+  if (data.excerpt !== undefined && data.description !== undefined) throw new PostError(relativePath, "set excerpt or description, not both");
   const excerptSource = data.excerpt ?? data.description;
   let excerpt;
   if (excerptSource !== undefined) {

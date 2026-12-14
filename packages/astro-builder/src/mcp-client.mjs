@@ -47,14 +47,34 @@ function headerValue(value) {
 }
 
 /**
+ * Why `endpoint` cannot be the Site's MCP URL, or null when it can: it must be
+ * an absolute https URL (http only for localhost) with no user information,
+ * not even an empty one, and no fragment.
+ */
+export function endpointProblem(endpoint) {
+  if (typeof endpoint !== "string") return "the MCP endpoint must be a URL";
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return "the MCP endpoint is not a valid URL";
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) {
+    return "the MCP endpoint must use https (http is allowed only for localhost)";
+  }
+  // new URL drops an empty user part, so look for "@" in the authority itself.
+  if (url.username || url.password || /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*@/.test(endpoint.trim())) return "the MCP endpoint must not contain credentials";
+  if (endpoint.includes("#")) return "the MCP endpoint must not contain a fragment";
+  return null;
+}
+
+/**
  * @param {{ endpoint: string, presentation: string, fetch?: typeof fetch, timeoutMs?: number }} options
  */
 export function createMcpClient({ endpoint, presentation, fetch: fetchImpl = globalThis.fetch, timeoutMs = 60_000 }) {
+  const problem = endpointProblem(endpoint);
+  if (problem) throw new McpError("config", "insecure_endpoint", problem);
   const url = new URL(endpoint);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) {
-    throw new McpError("config", "insecure_endpoint", "the MCP endpoint must use https (http is allowed only for localhost)");
-  }
-  if (url.username || url.password) throw new McpError("config", "insecure_endpoint", "the MCP endpoint must not contain credentials");
   if (!isPresentation(presentation)) {
     throw new McpError("config", "invalid_credential", "the Application Password does not have the v1.<id>.<secret> form");
   }

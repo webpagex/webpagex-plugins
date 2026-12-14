@@ -324,7 +324,7 @@ describe("push and publish against a fake Site", () => {
     assert.match(result.out, /created b\.md/);
 
     reset();
-    hooks.beforeTool = () => ({ content: [{ type: "text", text: JSON.stringify({ resultType: "failed", code: "outcome_unconfirmed", message: "Could not confirm.", retryDisposition: "retry_same_input" }) }], isError: true });
+    hooks.beforeTool = () => ({ content: [{ type: "text", text: JSON.stringify({ resultType: "failed", code: "outcome_unconfirmed", message: "Could not confirm.", retryDisposition: "reconcile_first" }) }], isError: true });
     dir = project(site.endpoint, { "a.md": post("A"), "b.md": post("B") });
     result = await run(dir, ["push"]);
     assert.equal(result.code, EXIT.failed);
@@ -415,6 +415,13 @@ describe("push and publish against a fake Site", () => {
       assert.equal(result.code, EXIT.usage);
     }
     chmodSync(file, 0o600);
+    if (process.platform !== "win32") {
+      const link = path.join(dir, "password-link");
+      symlinkSync(file, link);
+      result = await run(dir, ["push", "--password-file", link], { env: {} });
+      assert.equal(result.code, EXIT.usage);
+      assert.match(result.err, /is a symbolic link; name the file itself/);
+    }
     result = await run(dir, ["push", "--password-file", file], { env: {} });
     assert.equal(result.code, EXIT.ok, result.err);
   });
@@ -516,15 +523,24 @@ describe("push and publish against a fake Site", () => {
     assert.deepEqual(site.calls, []);
   });
 
-  test("a tag change is pushed", async () => {
-    reset();
-    const dir = project(site.endpoint, { "a.md": post("A") });
-    assert.equal((await run(dir, ["push"])).code, EXIT.ok);
-    writeFileSync(path.join(dir, "src/content/posts/a.md"), post("A", "Some text.", "tagIds: [019b0000-0000-7000-8000-000000000d01]\n"));
-    const result = await run(dir, ["push"]);
-    assert.equal(result.code, EXIT.ok);
-    assert.deepEqual(site.calls.at(-1).args.tagIds, ["019b0000-0000-7000-8000-000000000d01"]);
-  });
+  for (const [name, frontmatter, field, expected] of [
+    ["tag", "tagIds: [019b0000-0000-7000-8000-000000000d01]\n", "tagIds", ["019b0000-0000-7000-8000-000000000d01"]],
+    ["category", "categoryIds: [019b0000-0000-7000-8000-000000000c01]\n", "categoryIds", ["019b0000-0000-7000-8000-000000000c01"]],
+    ["locale", "locale: de\n", "locale", "de"],
+  ]) {
+    test(`a ${name} change is pushed as a new version`, async () => {
+      reset();
+      const dir = project(site.endpoint, { "a.md": post("A") });
+      assert.equal((await run(dir, ["push"])).code, EXIT.ok);
+      writeFileSync(path.join(dir, "src/content/posts/a.md"), post("A", "Some text.", frontmatter));
+      const result = await run(dir, ["push"]);
+      assert.equal(result.code, EXIT.ok, result.err);
+      assert.equal(site.calls.at(-1).name, "core__save_post");
+      assert.deepEqual(site.calls.at(-1).args[field], expected);
+      assert.equal(state(dir).posts["a.md"].version, 2);
+      assert.equal([...site.posts.values()][0].version, 2);
+    });
+  }
 
   test("a changed postType is refused for an existing Post", async () => {
     reset();
@@ -547,6 +563,28 @@ describe("push and publish against a fake Site", () => {
     assert.deepEqual(site.calls, []);
   });
 
+  test("an entry that is not UTF-8 or is larger than 1 MiB is refused, and the others are still checked", async () => {
+    const dir = project("https://site.example/mcp", { "good.md": post("Good") });
+    writeFileSync(path.join(dir, "src/content/posts/latin1.md"), Buffer.from([0x2d, 0x2d, 0x2d, 0x0a, 0x74, 0x69, 0x74, 0x6c, 0x65, 0x3a, 0x20, 0xe9, 0x0a]));
+    writeFileSync(path.join(dir, "src/content/posts/big.md"), post("Big", "x".repeat(1024 * 1024)));
+    const result = await run(dir, ["check"], { fetch: noNetwork });
+    assert.equal(result.code, EXIT.usage);
+    assert.match(result.err, /latin1\.md: is not valid UTF-8/);
+    assert.match(result.err, /big\.md: is larger than 1048576 bytes/);
+    assert.doesNotMatch(result.err, /good\.md/);
+  });
+
+  test("naming the same entry twice publishes it once", async () => {
+    reset();
+    // With approval pending, naming the entry again would ask again, so a
+    // second call here would mean the names were not deduplicated.
+    hooks.publication = () => ({ disposition: "requires-approval" });
+    const dir = project(site.endpoint, { "a.md": post("A") });
+    const result = await run(dir, ["publish", "a.md", "src/content/posts/a.md", "a.md"]);
+    assert.equal(result.code, EXIT.ok, result.err);
+    assert.equal(site.calls.length, 1);
+  });
+
   test("a damaged pending entry is refused", async () => {
     const good = { tool: "core__create_post", idempotencyKey: "wpx-astro.0123456789abcdef", digest: "A".repeat(43), postType: "article", args: { siteId: SITE_ID } };
     for (const [name, pending, expected] of [
@@ -554,6 +592,9 @@ describe("push and publish against a fake Site", () => {
       ["short key", { "a.md": { ...good, idempotencyKey: "short" } }, /invalid pending entry/],
       ["other Site", { "a.md": { ...good, args: { siteId: "019b0000-0000-7000-8000-000000000999" } } }, /invalid pending entry/],
       ["array", [good], /invalid pending list/],
+      ["save without a Post id", { "a.md": { ...good, tool: "core__save_post", args: { siteId: SITE_ID, expectedVersion: 1 } } }, /invalid pending entry/],
+      ["save with a bad Post id", { "a.md": { ...good, tool: "core__save_post", args: { siteId: SITE_ID, postId: "x", expectedVersion: 1 } } }, /invalid pending entry/],
+      ["publish without a version", { "a.md": { ...good, tool: "core__publish_post", args: { siteId: SITE_ID, postId: "019b0000-0000-7000-8000-0000000000a1" } } }, /invalid pending entry/],
     ]) {
       reset();
       const dir = project(site.endpoint, { "a.md": post("A") });
@@ -657,6 +698,30 @@ describe("push and publish against a fake Site", () => {
     const result = await run(dir, ["push"]);
     assert.equal(result.code, EXIT.ok, result.err);
     assert.equal(existsSync(path.join(dir, ".wpx-astro/lock")), false);
+  });
+
+  test("an endpoint that is not a usable URL is a usage error, even for check", async () => {
+    for (const [endpoint, message] of [
+      ["not a url", /is not a valid URL/],
+      ["https://@site.example/mcp", /must not contain credentials/],
+      ["https://site.example/mcp#x", /must not contain a fragment/],
+      ["ftp://site.example/mcp", /must use https/],
+    ]) {
+      const dir = project(endpoint, { "a.md": post("A") });
+      for (const command of ["check", "push"]) {
+        const result = await run(dir, [command], { fetch: noNetwork });
+        assert.equal(result.code, EXIT.usage, `${endpoint} ${command}`);
+        assert.match(result.err, message);
+      }
+    }
+  });
+
+  test("a content directory whose name only starts with two dots is inside the project", async () => {
+    const dir = project("https://site.example/mcp", {}, { contentDir: "..posts" });
+    mkdirSync(path.join(dir, "..posts"));
+    writeFileSync(path.join(dir, "..posts/a.md"), post("A"));
+    const result = await run(dir, ["check"], { fetch: noNetwork });
+    assert.equal(result.code, EXIT.ok, result.err);
   });
 
   test("refuses plain http to anything but localhost", async () => {
