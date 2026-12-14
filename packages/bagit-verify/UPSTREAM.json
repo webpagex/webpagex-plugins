@@ -1,6 +1,6 @@
 {
   "repository": "webpagex/webpagex",
-  "commit": "54381f72893e32c9ac4d2e2a41eaa7093b76a2e2",
+  "commit": "d1048929eb31441702b41d7b906c404cf22914d7",
   "files": [
     {
       "upstream": "scripts/ecosystem/verify-site-bag.mjs",
