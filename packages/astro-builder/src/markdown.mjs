@@ -186,10 +186,17 @@ const MARKS = [
   ["_", "italic"],
 ];
 
-/** The length of the run of `ch` that starts at `at`. */
-function runLength(source, at, ch) {
+/** `text` without the spaces and tabs at its end. */
+function trimEndSpaces(text) {
+  let end = text.length;
+  while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end -= 1;
+  return text.slice(0, end);
+}
+
+/** The length of the run of `ch` that starts at `at`, counting no further than `max`. */
+function runLength(source, at, ch, max = Infinity) {
   let run = 0;
-  while (source[at + run] === ch) run += 1;
+  while (run < max && source[at + run] === ch) run += 1;
   return run;
 }
 
@@ -219,7 +226,8 @@ function findClose(source, from, token, memo) {
   const known = memo.stretch.get(token);
   if (known && from >= known.from && from < known.to) {
     if (source[from] === ch) {
-      const close = closesAt(from, runLength(source, from, ch), token);
+      // closesAt only tells runs of 1, 2, 3 and more apart, so a long run is not read to its end.
+      const close = closesAt(from, runLength(source, from, ch, 4), token);
       if (close !== -1) return close;
     }
     return known.answer;
@@ -314,6 +322,7 @@ export function parseInline(text, line) {
 
   const walk = (source, marks) => {
     const memo = { stretch: new Map(), fromSpecial: new Map() };
+    let closeBracket = -2;
     let buffer = "";
     let i = 0;
     const flush = () => {
@@ -321,17 +330,33 @@ export function parseInline(text, line) {
       buffer = "";
     };
     while (i < source.length) {
+      if (source[i] === " ") {
+        // A run of spaces is either a hard break (two or more before a line
+        // end) or text, so it is read once, as a whole.
+        let end = i;
+        while (source[end] === " ") end += 1;
+        if (end - i >= 2 && source[end] === "\n") {
+          flush();
+          nodes.push({ type: "hard-break" });
+          i = end + 1;
+          while (source[i] === " " || source[i] === "\t") i += 1;
+        } else {
+          buffer += source.slice(i, end);
+          i = end;
+        }
+        continue;
+      }
       const rest = source.slice(i);
-      if (rest.startsWith("\\\n") || /^ {2,}\n/.test(rest)) {
+      if (rest.startsWith("\\\n")) {
         flush();
         nodes.push({ type: "hard-break" });
-        i += rest.startsWith("\\") ? 2 : /^ +\n/.exec(rest)[0].length;
+        i += 2;
         while (source[i] === " " || source[i] === "\t") i += 1;
         continue;
       }
       if (source[i] === "\n") {
         // A soft line break: the spaces around it are not part of the text.
-        buffer = `${buffer.replace(/[ \t]+$/, "")} `;
+        buffer = `${trimEndSpaces(buffer)} `;
         i += 1;
         while (source[i] === " " || source[i] === "\t") i += 1;
         continue;
@@ -363,7 +388,10 @@ export function parseInline(text, line) {
         continue;
       }
       if (source[i] === "[") {
-        const bracket = /^\[([^\]]*)\]/.exec(rest);
+        // The first "]" from here, found once per walk and moved on only once
+        // passed, so text full of "[" without a "]" is read once.
+        if (closeBracket !== -1 && closeBracket < i) closeBracket = source.indexOf("]", i);
+        const bracket = closeBracket === -1 ? null : [source.slice(i, closeBracket + 1), source.slice(i + 1, closeBracket)];
         const after = bracket === null ? "" : rest.slice(bracket[0].length);
         if (bracket !== null && after.startsWith("(")) {
           const link = /^\[([^\]]*)\]\(([^()\s]+)(?:\s+"([^"\n]*)")?\)/.exec(rest);

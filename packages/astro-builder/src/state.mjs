@@ -13,8 +13,8 @@
 // must be a real directory and real files, so a link planted in the project
 // cannot make a run write somewhere else.
 
-import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
 
@@ -172,62 +172,67 @@ export function saveState(projectDir, state) {
 
 /**
  * Takes the project's lock, or refuses if another live run holds it. Returns
- * the release function, which removes the lock only while it is still this
- * run's own file.
+ * the release function, which removes the lock only while it still holds this
+ * run's own owner text.
  *
- * A lock left by a run on this machine whose process is gone is taken over,
- * but only under a second, short-lived lock (lock.takeover), and only after
- * reading the lock again there: two runs that both find the same stale lock
- * cannot both remove it, and neither can remove a lock that a live run has
- * just taken. A lock.takeover left by a run that died while holding it is
- * stale in the same way, and is cleared before the takeover (see
- * clearStaleGuard), so a crash at any point never needs a manual fix.
+ * The lock is written in full under a random temporary name and then linked
+ * into place, so it is never seen empty and is never replaced: linking fails
+ * while a lock is there. Each run's owner text is unique (it ends in a random
+ * id) and a lock file is never rewritten, so its text identifies it.
+ *
+ * A lock left by a run on this machine whose process is gone is cleared before
+ * this run takes its own (see clearDeadLock), and that clearing can only ever
+ * remove the dead run's file, however many runs try at once.
  */
 export function acquireLock(projectDir) {
   const directory = stateDirectory(projectDir);
   const file = path.join(directory, "lock");
   const owner = `${process.pid}@${hostname()} ${randomUUID()}`;
-  const guard = path.join(directory, "lock.takeover");
-  const busy = () => new StateError(`another wpx-astro run is using this project; if none is, delete ${file}${lstatOrNull(guard) ? ` and ${guard}` : ""}`);
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const held = createExclusive(file, owner);
-    if (held) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (createExclusive(file, owner)) {
       return () => {
         try {
-          if (sameFile(file, held) && readLock(file) === owner) unlinkSync(file);
+          if (readLock(file) === owner) unlinkSync(file);
         } catch {
           // Releasing must not hide the run's own error; a lock left behind
           // is reported, with its path, by the next run.
         }
       };
     }
-    if (attempt > 0 || !takeOverStaleLock(directory, file)) throw busy();
+    if (!clearDeadLock(file)) break;
   }
-  throw busy();
+  const claims = deadClaims(file);
+  throw new StateError(`another wpx-astro run is using this project; if none is, delete ${[file, ...claims].join(" and ")}`);
 }
 
-/** Creates `file` with `text` unless something is already there; answers its dev and ino, or null. */
+/**
+ * Puts `text` at `file` unless something is already there. Answers whether it
+ * did. The text is written to a temporary file first and then linked into
+ * place, which never replaces an existing file.
+ */
 function createExclusive(file, text) {
-  let handle;
+  const temporary = `${file}.${randomUUID()}.tmp`;
   try {
-    handle = openSync(file, "wx", 0o600);
+    const handle = openSync(temporary, "wx", 0o600);
+    try {
+      writeSync(handle, `${text}\n`);
+      fsyncSync(handle);
+    } finally {
+      closeSync(handle);
+    }
+    try {
+      linkSync(temporary, file);
+      return true;
+    } catch (error) {
+      if (error.code === "EEXIST") return false;
+      throw error;
+    }
   } catch (error) {
-    if (error.code === "EEXIST") return null;
+    if (error instanceof StateError) throw error;
     throw new StateError(`cannot create ${file}: ${error.message}`);
-  }
-  try {
-    writeSync(handle, `${text}\n`);
-    fsyncSync(handle);
-    const { dev, ino } = fstatSync(handle);
-    return { dev, ino };
   } finally {
-    closeSync(handle);
+    rmSync(temporary, { force: true });
   }
-}
-
-function sameFile(file, identity) {
-  const stat = lstatOrNull(file);
-  return stat !== null && stat.isFile() && !stat.isSymbolicLink() && stat.dev === identity.dev && stat.ino === identity.ino;
 }
 
 /** The lock's text, or null when it is gone, not a regular file or unreadable. */
@@ -241,76 +246,57 @@ function readLock(file) {
   }
 }
 
-/** Removes `file` if it is a stale lock, while holding lock.takeover. Answers whether it did. */
-function takeOverStaleLock(directory, file) {
-  const guard = path.join(directory, "lock.takeover");
-  const owner = `${process.pid}@${hostname()} ${randomUUID()}`;
-  let held = createExclusive(guard, owner);
-  if (!held && clearStaleGuard(guard)) held = createExclusive(guard, owner);
-  if (!held) return false;
-  try {
-    const stat = lstatOrNull(file);
-    if (stat === null) return true;
-    if (stat.isSymbolicLink() || !stat.isFile()) throw new StateError(`${file} is not a regular file; remove it`);
-    if (!isStale(file, stat)) return false;
-    // Still the same stale file: nobody can replace it while we hold the guard,
-    // because taking it over needs the guard and creating it needs it gone.
-    if (!sameFile(file, stat)) return false;
-    unlinkSync(file);
-    return true;
-  } finally {
-    if (sameFile(guard, held)) unlinkSync(guard);
-  }
-}
-
 /**
- * Removes a lock.takeover left by a run that died while holding it. Answers
- * whether it removed one.
+ * Removes the lock at `file` if it was left by a run that is gone. Answers
+ * whether the name is now free to take.
  *
- * The guard is moved aside under a random name before it is removed, and the
- * file that was moved is checked to be the one judged stale. If another run
- * cleared the stale guard and took a new one in between, the move caught that
- * live guard instead: it is linked back in place (which never replaces a file)
- * and nothing is removed, so a live guard is never lost.
+ * Several runs may find the same dead lock. Each one first claims that lock by
+ * linking it to a name made from its text (lock.dead-<hash>); only one link to
+ * that name can succeed, so only one run goes on. The winner then reads its
+ * claim: if the text is the dead run's, the file at `file` is the dead lock
+ * (nothing else removes a dead run's lock, and a new lock cannot appear while
+ * the name is taken), so it removes it and then its claim. If the text is
+ * another's, a live run took the lock in between, and it only drops its claim.
+ * A run that dies between the link and the removal leaves the claim behind,
+ * and the next run asks for both files to be deleted rather than guessing.
  */
-function clearStaleGuard(guard) {
-  const stat = lstatOrNull(guard);
-  if (stat === null || stat.isSymbolicLink() || !stat.isFile() || !isStale(guard, stat)) return false;
-  const aside = `${guard}.${randomUUID()}.stale`;
-  try {
-    renameSync(guard, aside);
-  } catch (error) {
-    if (error.code === "ENOENT") return false;
-    throw new StateError(`cannot move ${guard} aside: ${error.message}`);
-  }
-  if (sameFile(aside, stat)) {
-    rmSync(aside, { force: true });
-    return true;
-  }
-  try {
-    linkSync(aside, guard);
-  } catch {
-    // A guard is in place again; the one moved aside is no longer needed there.
-  }
-  rmSync(aside, { force: true });
-  return false;
-}
-
-/**
- * Whether the lock file `file`, as `stat` saw it, is stale: written by a run
- * on this machine whose process is gone, or still empty well after it was
- * created (the run died between creating it and writing its owner). It must
- * still be the same file after it is read.
- */
-function isStale(file, stat) {
+function clearDeadLock(file) {
+  const stat = lstatOrNull(file);
+  if (stat === null) return true;
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new StateError(`${file} is not a regular file; remove it`);
   const text = readLock(file);
-  if (!sameFile(file, stat)) return false;
-  if (text === "") return Date.now() - stat.mtimeMs > EMPTY_LOCK_GRACE_MS;
-  return lockIsStale(text);
+  if (text === null) return lstatOrNull(file) === null;
+  if (!lockIsStale(text)) return false;
+  const claim = `${file}.dead-${createHash("sha256").update(text).digest("hex").slice(0, 32)}`;
+  try {
+    linkSync(file, claim);
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    if (error.code === "EEXIST") return false;
+    throw new StateError(`cannot claim ${file}: ${error.message}`);
+  }
+  if (readLock(claim) !== text) {
+    rmSync(claim, { force: true });
+    return false;
+  }
+  try {
+    unlinkSync(file);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw new StateError(`cannot remove ${file}: ${error.message}`);
+  }
+  rmSync(claim, { force: true });
+  return true;
 }
 
-/** How long an empty lock file is taken to be one still being written. */
-const EMPTY_LOCK_GRACE_MS = 60_000;
+/** Claims on dead locks left behind by a run that stopped while clearing one. */
+function deadClaims(file) {
+  const prefix = `${path.basename(file)}.dead-`;
+  try {
+    return readdirSync(path.dirname(file)).filter(name => name.startsWith(prefix)).map(name => path.join(path.dirname(file), name));
+  } catch {
+    return [];
+  }
+}
 
 /** A lock written by a run on this machine whose process is gone. */
 function lockIsStale(text) {

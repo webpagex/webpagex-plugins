@@ -288,6 +288,11 @@ describe("review round 3", () => {
     assert.equal(parseInline("**** a ".repeat(5000), 1).map(node => node.value).join("").length, 34999);
     parseInline("**a ".repeat(8000), 1);
     parseInline("\\* _ ".repeat(6000), 1);
+    // One long run, long runs of spaces, "[" with no "]", and soft breaks after long text.
+    for (const ch of ["*", "_", "~"]) parseInline(ch.repeat(65536), 1);
+    assert.equal(parseInline(`x${" ".repeat(65000)}y`, 1).map(node => node.value).join("").length, 65002);
+    parseInline("[a ".repeat(21845), 1);
+    parseInline("a \n".repeat(21845), 1);
     // Each run's close is the last pair, and every one of them is refused but the last.
     for (const [unit, tail] of [["**** a ", "**end**"], ["____ a ", "__end__"], ["**** a \\* ", "**end**"]]) {
       const nodes = parseInline(unit.repeat(Math.floor(63000 / unit.length)) + tail, 1);

@@ -311,9 +311,9 @@ async function runRemote(command, options, config, posts, io) {
         state.posts[file] = { postId: result.postId, version: result.version, digest, postType };
         io.out(`created ${file} -> ${result.postId}`);
       } else if (tool === "core__save_post") {
-        // A save settled from a pending request may have no record yet (the
-        // record is written with the answer), so the Post id comes from the request.
-        state.posts[file] = { ...(record ?? {}), postId: record?.postId ?? args.postId, version: result.post.version, digest, postType };
+        // The Post id is the one the request named, which the answer was checked
+        // against; a save settled from a pending request may have no record yet.
+        state.posts[file] = { ...(record ?? {}), postId: args.postId, version: result.post.version, digest, postType };
         io.out(`${result.post.disposition === "unchanged" ? "unchanged in the Site" : "updated"} ${file} -> version ${result.post.version}`);
       } else {
         const outcome = result.result;
