@@ -50,6 +50,11 @@ node packages/client-skills/src/validate-skill-source.mjs --help
 - Flags: `--source-dir <dir>` or `--all` (mutually exclusive), optional `--json`, `--help` / `-h`.
 - Exit status: `0` on success, `1` on validation failure, `2` on invalid arguments/usage.
 - Output: emits success (`SKILL_SOURCE_OK ...` or `{"ok":true,"validated":[...]}`) to `stdout`, and failures/usage errors (`SKILL_SOURCE_FAILED <code>` or `{"ok":false,"code":...}`) to `stderr`.
+- Custody requirements (matching WebpageX core's `pack-skill-bundle`): source directories and files must be owned by the current user, free of symlinks (including symlinked ancestor paths such as `/tmp` on macOS — pass the `realpath`), non-executable, single-link, and not group- or world-writable. Under `umask 002` (common on Ubuntu/Debian user-private-group checkouts, which creates `0775`/`0664` modes), clear group write bits before validating a checkout directly:
+
+```sh
+chmod -R go-w packages/client-skills/skills
+```
 
 ### `wpx-verify-skill`
 

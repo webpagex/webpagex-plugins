@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { normalizeCollisionKey } from "../src/lib/wpx-contracts.mjs";
+import { SKILL_BUNDLE_LIMITS, normalizeCollisionKey } from "../src/lib/wpx-contracts.mjs";
 import { runValidateSkillSourceCli, validateSkillSourceDirectory } from "../src/validate-skill-source.mjs";
 import { copySkillSource, makeScratchDir } from "./support/pack-test-skill.mjs";
 
@@ -11,6 +11,23 @@ const PKG_ROOT = path.resolve(import.meta.dirname, "..");
 const CLI_PATH = path.join(PKG_ROOT, "src", "validate-skill-source.mjs");
 const EDITORIAL_DIR = path.join(PKG_ROOT, "skills", "editorial-publish-workflow");
 const ASTRO_DIR = path.join(PKG_ROOT, "skills", "astro-content-sync");
+
+function stageBundledSkills(scratch) {
+  const rawRoot = path.join(PKG_ROOT, "skills");
+  const skillsRoot = path.join(scratch, "skills");
+  mkdirSync(skillsRoot, { mode: 0o700 });
+  for (const entry of readdirSync(rawRoot, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      copySkillSource(path.join(rawRoot, entry.name), path.join(skillsRoot, entry.name));
+    }
+  }
+  chmodSync(skillsRoot, 0o700);
+  return {
+    skillsRoot,
+    editorialDir: path.join(skillsRoot, "editorial-publish-workflow"),
+    astroDir: path.join(skillsRoot, "astro-content-sync"),
+  };
+}
 
 function runCli(args, cliPath = CLI_PATH) {
   try {
@@ -34,25 +51,32 @@ function runCli(args, cliPath = CLI_PATH) {
   }
 }
 
-test("bundled reference Skills pass validateSkillSourceDirectory and --all CLI", () => {
-  const editorial = validateSkillSourceDirectory(EDITORIAL_DIR);
+test("bundled reference Skills pass validateSkillSourceDirectory and --all CLI", t => {
+  const staged = stageBundledSkills(makeScratchDir(t));
+  const editorial = validateSkillSourceDirectory(staged.editorialDir);
   assert.equal(editorial.id, "webpagex/editorial-publish-workflow");
   assert.equal(editorial.version, "1.0.0");
 
-  const astro = validateSkillSourceDirectory(ASTRO_DIR);
+  const astro = validateSkillSourceDirectory(staged.astroDir);
   assert.equal(astro.id, "webpagex/astro-content-sync");
   assert.equal(astro.version, "1.0.0");
 
-  const cliAll = runCli(["--all", "--json"]);
-  assert.equal(cliAll.status, 0, cliAll.stderr);
-  const parsed = JSON.parse(cliAll.stdout);
+  let stdout = "";
+  let stderr = "";
+  const exitCode = runValidateSkillSourceCli(["--all", "--json"], {
+    stdout: { write(chunk) { stdout += chunk; } },
+    stderr: { write(chunk) { stderr += chunk; } },
+    skillsRoot: staged.skillsRoot,
+  });
+  assert.equal(exitCode, 0, stderr);
+  const parsed = JSON.parse(stdout);
   assert.equal(parsed.ok, true);
   assert.deepEqual(parsed.validated.map(item => item.id), [
     "webpagex/astro-content-sync",
     "webpagex/editorial-publish-workflow",
   ]);
 
-  const cliSingle = runCli(["--source-dir", EDITORIAL_DIR]);
+  const cliSingle = runCli(["--source-dir", staged.editorialDir]);
   assert.equal(cliSingle.status, 0, cliSingle.stderr);
   assert.match(cliSingle.stdout, /^SKILL_SOURCE_OK webpagex\/editorial-publish-workflow@1\.0\.0 files=3\n$/);
 });
@@ -85,9 +109,10 @@ test("CLI prints help for --help/-h and exits 2 with JSON or plain errors on inv
 
 test("CLI runs cleanly from a symlinked bin entrypoint", { skip: process.platform === "win32" }, t => {
   const scratch = makeScratchDir(t);
+  const staged = stageBundledSkills(scratch);
   const binLink = path.join(scratch, "wpx-validate-skill-source");
   symlinkSync(CLI_PATH, binLink);
-  const res = runCli(["--source-dir", ASTRO_DIR, "--json"], binLink);
+  const res = runCli(["--source-dir", staged.astroDir, "--json"], binLink);
   assert.equal(res.status, 0, res.stderr);
   assert.equal(JSON.parse(res.stdout).validated[0].id, "webpagex/astro-content-sync");
 });
@@ -228,18 +253,154 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
   );
   assert.throws(() => validateSkillSourceDirectory(bareTokenDir), { code: "skill_secret_leak_detected" });
 
-  // Benign documentation mentioning --password-file and Application Password passes cleanly.
+  // Benign documentation mentioning --password-file, Application Password, null JSON secret fields, and kebab words passes cleanly.
   const benignDir = path.join(scratch, "benign-docs");
   copySkillSource(ASTRO_DIR, benignDir);
   writeFileSync(
     path.join(benignDir, "SKILL.md"),
-    "# Auth notes\n\nUse `--password-file` or mention applicationPassword conceptually with maxTokens: 100.\n",
+    [
+      "# Auth notes",
+      "",
+      "Use `--password-file` or mention applicationPassword conceptually with maxTokens: 100.",
+      "Kebab identifier `task-sk-12345678901234567890` is not a secret.",
+      "password: null",
+      "password:   ",
+      "credentials: \t",
+      "token: \"\"",
+      "secret: # placeholder only",
+      "```json",
+      "{",
+      "  \"token\": null,",
+      "  \"other\": \"ok\"",
+      "}",
+      "```",
+      "",
+    ].join("\n"),
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    path.join(benignDir, "fixtures", "benign-fields.json"),
+    JSON.stringify({
+      token: null,
+      password: "",
+      credentials: { token: null },
+      passwordFile: "/run/secrets/pw",
+      maxTokens: 100,
+    }),
     { mode: 0o600 },
   );
   assert.equal(validateSkillSourceDirectory(benignDir).id, "webpagex/astro-content-sync");
+
+  // Expanded leaked secret formats (WebpageX App Password, sk_live_, gho_/ghs_, xoxb-, AIza, curl -u, YAML password:, prefixed JSON key).
+  const secretSamples = [
+    ["app-password", "SKILL.md", `v1.019b0000-0000-7000-8000-0000000000aa.${"A".repeat(43)}\n`],
+    ["stripe-live", "SKILL.md", `sk_live_${"a".repeat(24)}\n`],
+    ["gho-token", "SKILL.md", `gho_${"A".repeat(36)}\n`],
+    ["ghs-token", "SKILL.md", `ghs_${"B".repeat(36)}\n`],
+    ["slack-bot", "SKILL.md", `xoxb-${"1234567890-abcdef".repeat(2)}\n`],
+    ["google-api", "SKILL.md", `AIza${"0123456789ABCDEFGHIJKLMNO_pqrstuvwx"}\n`],
+    ["curl-short-u", "SKILL.md", "curl -u admin:synthetic-pw https://example.test/api\n"],
+    ["curl-attached-u", "SKILL.md", "curl -uadmin:synthetic-pw https://example.test/api\n"],
+    ["curl-long-user", "SKILL.md", "curl --user=alice:synthetic-pw https://example.test/api\n"],
+    ["yaml-password", "SKILL.md", "password: synthetic-secret-value\n"],
+    ["yaml-prefixed-pass", "SKILL.md", "wp_app_password: \"synthetic-secret\"\n"],
+    ["json-prefixed-pass", "fixtures/astro-push-check.json", JSON.stringify({ wp_app_password: "synthetic-secret" })],
+  ];
+  for (const [label, targetRel, content] of secretSamples) {
+    const dir = path.join(scratch, `leak-${label}`);
+    copySkillSource(ASTRO_DIR, dir);
+    writeFileSync(path.join(dir, targetRel), content, { mode: 0o600 });
+    assert.throws(() => validateSkillSourceDirectory(dir), { code: "skill_secret_leak_detected" }, label);
+  }
 });
 
-test("rejects symlinks, hardlinks, executable bits, empty dirs, and writable directory modes", { skip: process.platform === "win32" }, t => {
+test("rejects non-object skill.json manifests", t => {
+  const scratch = makeScratchDir(t);
+  for (const [label, payload] of [
+    ["null", "null"],
+    ["array", "[]"],
+    ["string", "\"text\""],
+    ["number", "42"],
+  ]) {
+    const dir = path.join(scratch, `manifest-${label}`);
+    copySkillSource(ASTRO_DIR, dir);
+    writeFileSync(path.join(dir, "skill.json"), payload, { mode: 0o600 });
+    assert.throws(
+      () => validateSkillSourceDirectory(dir),
+      err => err.code === "skill_manifest_invalid" && err.detail === "skill.json",
+      label,
+    );
+  }
+});
+
+test("enforces size, depth, path-byte, file-count, and total-byte bundle limits", t => {
+  const scratch = makeScratchDir(t);
+
+  // 1. Single file > 2 MiB classifies as skill_source_limits_exceeded with rel detail.
+  const bigFileDir = path.join(scratch, "big-file");
+  copySkillSource(ASTRO_DIR, bigFileDir);
+  const bigFilePath = path.join(bigFileDir, "oversize.txt");
+  writeFileSync(bigFilePath, Buffer.alloc(SKILL_BUNDLE_LIMITS.maxFileBytes + 1, 0x61), { mode: 0o600 });
+  assert.throws(
+    () => validateSkillSourceDirectory(bigFileDir),
+    err => err.code === "skill_source_limits_exceeded" && err.detail === "oversize.txt",
+  );
+  rmSync(bigFilePath, { force: true });
+
+  // 2. Directory depth > maxDepth (8).
+  const deepDir = path.join(scratch, "too-deep");
+  copySkillSource(ASTRO_DIR, deepDir);
+  let cursor = deepDir;
+  for (let i = 1; i <= SKILL_BUNDLE_LIMITS.maxDepth; i += 1) {
+    cursor = path.join(cursor, `d${i}`);
+    mkdirSync(cursor, { mode: 0o700 });
+  }
+  writeFileSync(path.join(cursor, "leaf.txt"), "deep\n", { mode: 0o600 });
+  assert.throws(
+    () => validateSkillSourceDirectory(deepDir),
+    err => err.code === "skill_source_limits_exceeded" && err.detail === "d1/d2/d3/d4/d5/d6/d7/d8",
+  );
+
+  // 3. Payload path > maxPathBytes (`data/${rel}` > 255 while `rel` <= 255).
+  const longPathDir = path.join(scratch, "long-path");
+  copySkillSource(ASTRO_DIR, longPathDir);
+  const seg1 = "a".repeat(125);
+  const seg2 = `${"b".repeat(126)}.md`;
+  const longRel = `${seg1}/${seg2}`;
+  assert.equal(longRel.length, 255);
+  mkdirSync(path.join(longPathDir, seg1), { mode: 0o700 });
+  writeFileSync(path.join(longPathDir, longRel), "# Long\n", { mode: 0o600 });
+  assert.throws(
+    () => validateSkillSourceDirectory(longPathDir),
+    err => err.code === "skill_source_limits_exceeded" && err.detail === longRel,
+  );
+
+  // 4. Total files > maxFiles (256).
+  const manyFilesDir = path.join(scratch, "many-files");
+  copySkillSource(ASTRO_DIR, manyFilesDir);
+  for (let i = 0; i < SKILL_BUNDLE_LIMITS.maxFiles; i += 1) {
+    writeFileSync(path.join(manyFilesDir, `f${String(i).padStart(3, "0")}.txt`), "x", { mode: 0o600 });
+  }
+  assert.throws(
+    () => validateSkillSourceDirectory(manyFilesDir),
+    err => err.code === "skill_source_limits_exceeded" && typeof err.detail === "string" && err.detail.length > 0,
+  );
+
+  // 5. Total bytes > maxTotalBytes (16 MiB) using 9 x 2 MiB files (cleaned immediately).
+  const totalBytesDir = path.join(scratch, "total-bytes");
+  copySkillSource(ASTRO_DIR, totalBytesDir);
+  const chunk = Buffer.alloc(SKILL_BUNDLE_LIMITS.maxFileBytes, 0x62);
+  for (let i = 0; i < 9; i += 1) {
+    writeFileSync(path.join(totalBytesDir, `chunk-${i}.txt`), chunk, { mode: 0o600 });
+  }
+  assert.throws(
+    () => validateSkillSourceDirectory(totalBytesDir),
+    err => err.code === "skill_source_limits_exceeded" && /^chunk-\d+\.txt$/.test(err.detail),
+  );
+  rmSync(totalBytesDir, { recursive: true, force: true });
+});
+
+test("rejects symlinks, hardlinks, executable bits, empty dirs, group-writable files, umask 002 dirs, and symlinked ancestors with clear details", { skip: process.platform === "win32" }, t => {
   const scratch = makeScratchDir(t);
 
   const symlinkDir = path.join(scratch, "symlink-child");
@@ -250,7 +411,47 @@ test("rejects symlinks, hardlinks, executable bits, empty dirs, and writable dir
   const hardlinkDir = path.join(scratch, "hardlink-child");
   copySkillSource(ASTRO_DIR, hardlinkDir);
   linkSync(path.join(hardlinkDir, "SKILL.md"), path.join(hardlinkDir, "hardcopy.md"));
-  assert.throws(() => validateSkillSourceDirectory(hardlinkDir), { code: "skill_source_file_invalid" });
+  assert.throws(
+    () => validateSkillSourceDirectory(hardlinkDir),
+    err => err.code === "skill_source_file_invalid" && /SKILL\.md.*hardlinks forbidden/.test(err.detail),
+  );
+
+  const writableFileDir = path.join(scratch, "writable-file");
+  copySkillSource(ASTRO_DIR, writableFileDir);
+  chmodSync(path.join(writableFileDir, "SKILL.md"), 0o664);
+  assert.throws(
+    () => validateSkillSourceDirectory(writableFileDir),
+    err => err.code === "skill_source_file_invalid" && /SKILL\.md.*chmod -R go-w/.test(err.detail),
+  );
+
+  // Simulate umask 002 checkout (0775 dirs / 0664 files), then verify chmod go-w resolves it.
+  const umask002Dir = path.join(scratch, "umask-002");
+  copySkillSource(ASTRO_DIR, umask002Dir);
+  chmodSync(path.join(umask002Dir, "SKILL.md"), 0o664);
+  chmodSync(path.join(umask002Dir, "skill.json"), 0o664);
+  chmodSync(path.join(umask002Dir, "fixtures", "astro-push-check.json"), 0o664);
+  chmodSync(path.join(umask002Dir, "fixtures"), 0o775);
+  chmodSync(umask002Dir, 0o775);
+  assert.throws(
+    () => validateSkillSourceDirectory(umask002Dir),
+    err => err.code === "skill_source_invalid" && /chmod -R go-w/.test(err.detail),
+  );
+  chmodSync(path.join(umask002Dir, "SKILL.md"), 0o644);
+  chmodSync(path.join(umask002Dir, "skill.json"), 0o644);
+  chmodSync(path.join(umask002Dir, "fixtures", "astro-push-check.json"), 0o644);
+  chmodSync(path.join(umask002Dir, "fixtures"), 0o755);
+  chmodSync(umask002Dir, 0o755);
+  assert.equal(validateSkillSourceDirectory(umask002Dir).id, "webpagex/astro-content-sync");
+
+  // Symlinked ancestor directory hints why realpath differs.
+  const realTargetDir = path.join(scratch, "real-skill");
+  copySkillSource(ASTRO_DIR, realTargetDir);
+  const ancestorLink = path.join(scratch, "ancestor-link");
+  symlinkSync(scratch, ancestorLink);
+  assert.throws(
+    () => validateSkillSourceDirectory(path.join(ancestorLink, "real-skill")),
+    err => err.code === "skill_source_invalid" && /symlinked ancestor/.test(err.detail),
+  );
 
   const emptySubdir = path.join(scratch, "empty-subdir");
   copySkillSource(ASTRO_DIR, emptySubdir);
@@ -266,7 +467,10 @@ test("rejects symlinks, hardlinks, executable bits, empty dirs, and writable dir
   const writableSubdir = path.join(scratch, "writable-subdir");
   copySkillSource(ASTRO_DIR, writableSubdir);
   chmodSync(path.join(writableSubdir, "fixtures"), 0o775);
-  assert.throws(() => validateSkillSourceDirectory(writableSubdir), { code: "skill_source_invalid" });
+  assert.throws(
+    () => validateSkillSourceDirectory(writableSubdir),
+    err => err.code === "skill_source_invalid" && /fixtures.*chmod -R go-w/.test(err.detail),
+  );
   chmodSync(path.join(writableSubdir, "fixtures"), 0o700);
 
   const execDir = path.join(scratch, "exec-bit");
@@ -279,12 +483,19 @@ test("rejects symlinks, hardlinks, executable bits, empty dirs, and writable dir
   assert.equal(JSON.parse(cliFail.stderr).code, "skill_executable_bit_forbidden");
 });
 
-test("normalizeCollisionKey folds case and NFC/NFD, and rejects colliding files on case-sensitive FS", t => {
+test("rejects non-ASCII NFC/NFD payload paths on disk and colliding ASCII case variants", t => {
   assert.equal(normalizeCollisionKey("SKILL.md"), normalizeCollisionKey("skill.md"));
   assert.equal(normalizeCollisionKey("fixtures/A.json"), normalizeCollisionKey("fixtures/a.json"));
   assert.equal(normalizeCollisionKey("cafe\u0301.md"), normalizeCollisionKey("CAF\u00C9.md"));
 
   const scratch = makeScratchDir(t);
+  for (const [label, fileName] of [["nfc", "caf\u00e9.md"], ["nfd", "cafe\u0301.md"]]) {
+    const unicodeDir = path.join(scratch, `unicode-${label}`);
+    copySkillSource(ASTRO_DIR, unicodeDir);
+    writeFileSync(path.join(unicodeDir, fileName), "# Unicode name\n", { mode: 0o600 });
+    assert.throws(() => validateSkillSourceDirectory(unicodeDir), { code: "skill_source_path_invalid" }, label);
+  }
+
   writeFileSync(path.join(scratch, "probe"), "", { mode: 0o600 });
   if (existsSync(path.join(scratch, "PROBE"))) {
     t.skip("the scratch file system ignores case in names");
@@ -299,8 +510,9 @@ test("normalizeCollisionKey folds case and NFC/NFD, and rejects colliding files 
 
 test("runValidateSkillSourceCli refuses symlinked skills root when running --all", { skip: process.platform === "win32" }, t => {
   const scratch = makeScratchDir(t);
+  const staged = stageBundledSkills(scratch);
   const linkRoot = path.join(scratch, "skills-link");
-  symlinkSync(path.join(PKG_ROOT, "skills"), linkRoot);
+  symlinkSync(staged.skillsRoot, linkRoot);
   let stderr = "";
   const code = runValidateSkillSourceCli(["--all", "--json"], {
     stdout: { write() {} },

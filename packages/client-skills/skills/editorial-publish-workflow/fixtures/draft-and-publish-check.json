@@ -2,11 +2,11 @@
   "fixtureVersion": 1,
   "scenario": "synthetic-editorial-draft-and-publish",
   "requiredToolOrder": [
-    "core/get-site",
-    "core/list-posts",
-    "core/create-post",
-    "core/save-post",
-    "core/publish-post"
+    "core__get_site",
+    "core__list_posts",
+    "core__create_post",
+    "core__save_post",
+    "core__publish_post"
   ],
   "requiredFields": {
     "generation": ["human", "ai_assisted", "ai_generated", "unknown"],
