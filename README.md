@@ -21,7 +21,9 @@ into this repository.
 
 - `packages/bagit-verify`: offline, zero-credential verifier for Site export
   bags.
-- `packages/astro-builder`: build Astro sites against WebpageX through MCP.
+- `packages/astro-builder` (`wpx-astro`): push an Astro content collection's
+  Markdown to a WebpageX Site as Posts through MCP, and ask the Site to publish
+  them. Reading Posts back comes next.
 - `packages/client-skills`: client Skill bundles (ADR-0055).
 
 ## Working here
