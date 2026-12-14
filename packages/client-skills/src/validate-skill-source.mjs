@@ -297,7 +297,7 @@ const MD_PROSE_LEAD_WORDS = new Set([
   "for", "from", "in", "of", "to", "via", "when", "if",
 ]);
 const MD_PROSE_WORD_RE = /^`?(?:--[a-z][a-z-]{1,30}|[A-Za-z][a-z'-]{0,24}|[A-Z]{2,5})`?[.,;:!?)]?$/;
-const INLINE_VALUE_END_CHARS = new Set([",", "}", ")", "]", ";", "`"]);
+const INLINE_VALUE_END_CHARS = new Set([",", "}", ")", ";", "`"]);
 
 function isAllowedPlaceholder(parsed, { isMarkdown, allowEnvVarRef }) {
   if (parsed.kind !== "token" && parsed.kind !== "quoted") return false;
@@ -374,10 +374,12 @@ function checkSecretText(text, rel, { isJson = false, isMarkdown = false } = {})
     INLINE_KV_RE.lastIndex = 0;
     let bracePos = 0;
     let braceDepth = 0;
+    let lineHasClose = null;
     let braceBalance = null;
     let braceSuffixMin = null;
     const hasUnmatchedCloseAhead = startIdx => {
-      if (!line.includes("}")) return false;
+      if (lineHasClose === null) lineHasClose = line.includes("}");
+      if (!lineHasClose) return false;
       if (braceBalance === null) {
         const len = line.length;
         braceBalance = new Int32Array(len + 1);
@@ -439,7 +441,7 @@ function checkSecretText(text, rel, { isJson = false, isMarkdown = false } = {})
           let clauseEnd = matchEnd;
           while (clauseEnd < line.length) {
             const ch = line[clauseEnd];
-            if (ch === "," || ch === ";" || ch === "{" || ch === "}") break;
+            if (ch === "," || ch === "{" || ch === "}") break;
             clauseEnd += 1;
           }
           const words = `${rawVal}${line.slice(matchEnd, clauseEnd)}`.trim().split(/\s+/).filter(Boolean);

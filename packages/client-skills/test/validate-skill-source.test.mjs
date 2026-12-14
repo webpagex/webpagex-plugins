@@ -369,6 +369,8 @@ test("rejects secret leakage across markdown and JSON (including .JSON and kebab
     ["md-inline-type-attached-hash", "SKILL.md", "{password: none#hunter2}\n"],
     ["md-inline-angle-attached-hash", "SKILL.md", "{api_key: <your-api-key>#hunter2}\n"],
     ["md-inline-stray-close-nested-open-prose", "SKILL.md", "{a: \"}\", password: the secret passphrase, b: {c: 1}}\n"],
+    ["md-inline-bracket-trailing-secret", "SKILL.md", "x {password: string]Xk9fQ2mLp8}\n"],
+    ["md-inline-semicolon-trailing-secret", "SKILL.md", "user admin, password: see below; Xk9fQ2mLp8\n"],
     ["trailing-after-blank-env", "fixtures/secrets.env", "PASSWORD=\"\" hunter2\n"],
     ["trailing-after-var-env", "fixtures/secrets.env", "PASSWORD=\"$WPX_PW\" hunter2\n"],
     ["trailing-after-angle-md", "SKILL.md", "api_key: \"<your-api-key>\" hunter2\n"],
@@ -672,4 +674,22 @@ test("runValidateSkillSourceCli refuses symlinked skills root when running --all
   });
   assert.equal(code, 1);
   assert.equal(JSON.parse(stderr).code, "skill_source_invalid");
+});
+
+test("scales linearly on ~1.87 MiB single-line Markdown docs with repeated prose-exempt clauses", t => {
+  const scratch = makeScratchDir(t);
+  const repeated = ", password: the value".repeat(85_000);
+  for (const [label, line] of [
+    ["no-brace", `x${repeated}\n`],
+    ["trailing-brace", `x${repeated} {}\n`],
+  ]) {
+    const dir = path.join(scratch, label);
+    copySkillSource(ASTRO_DIR, dir);
+    writeFileSync(path.join(dir, "SKILL.md"), line, { mode: 0o600 });
+    const started = performance.now();
+    const res = validateSkillSourceDirectory(dir);
+    const elapsedMs = performance.now() - started;
+    assert.equal(res.id, "webpagex/astro-content-sync", label);
+    assert.ok(elapsedMs < 5_000, `${label} took ${elapsedMs.toFixed(1)} ms (expected linear < 5000 ms)`);
+  }
 });
