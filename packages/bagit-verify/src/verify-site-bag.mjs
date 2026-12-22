@@ -73,6 +73,7 @@ const EXCLUDED_TABLES = new Set([
   "support_access_grants",
   "support_access_policies",
   "syndication_attempts",
+  "syndication_compliance_removals",
   "syndication_observations",
   "syndication_receipts",
   "theme_previews",
@@ -85,7 +86,7 @@ const EXCLUDED_TABLES = new Set([
 // `ADR-0059` D3 "exact site-export-inventory completeness"). A bag that lists
 // any other set, or leaves one out, is refused. The kernel test
 // `s3-bagit-sync-and-verifier` pins these to core's inventory.
-const INVENTORY_VERSION = 8;
+const INVENTORY_VERSION = 9;
 const EXPORTED_RECORD_SETS = Object.freeze([
   "agent_governance_policies",
   "approval_requests",
