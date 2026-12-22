@@ -1,18 +1,18 @@
 {
   "repository": "webpagex/webpagex",
-  "commit": "f92b49fce87a10e0a0965c341bd5fa9b1617059e",
+  "commit": "eedccb2bc84cc97d8e3779a30e1cabac446b2b34",
   "files": [
     {
       "upstream": "scripts/ecosystem/verify-site-bag.mjs",
       "vendored": "src/verify-site-bag.mjs",
-      "sha256": "5c3ef7933eb86234c3fe35d14bbd90dc512edc9cd7093efb4685d5e8d9977e54"
+      "sha256": "1cc144412c71a7e37da5d2686aaa0d2c512f09200e0cae8e1ba847b7d095f833"
     }
   ],
   "fixtures": [
     {
       "directory": "test/fixtures/rich-sample",
       "generator": "scripts/generate-fixture.mjs",
-      "sha256": "31834b83afe15422b29264e3a0eaf972fbafa64b7562bfef2f13fda446397056"
+      "sha256": "4c2ddeebe30c6cca2e3bae7553719bdc2fbd99699712d12f4001f59c401b3bd5"
     }
   ]
 }
