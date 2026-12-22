@@ -86,12 +86,13 @@ const EXCLUDED_TABLES = new Set([
 // `ADR-0059` D3 "exact site-export-inventory completeness"). A bag that lists
 // any other set, or leaves one out, is refused. The kernel test
 // `s3-bagit-sync-and-verifier` pins these to core's inventory.
-const INVENTORY_VERSION = 11;
+const INVENTORY_VERSION = 12;
 const EXPORTED_RECORD_SETS = Object.freeze([
   "agent_governance_policies",
   "approval_requests",
   "audit_records",
   "channel_bindings",
+  "content_feedback_annotations",
   "content_relations",
   "legal_holds",
   "mcp_exposure_policies",
@@ -107,6 +108,7 @@ const EXPORTED_RECORD_SETS = Object.freeze([
   "post_legal_snapshots",
   "post_terms",
   "posts",
+  "publication_metric_snapshots",
   "publication_policies",
   "publication_slots",
   "publications",
