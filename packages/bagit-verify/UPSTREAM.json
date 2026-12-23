@@ -1,11 +1,11 @@
 {
   "repository": "webpagex/webpagex",
-  "commit": "280dab2ca9fc246d5c352f5c13682dc6f8de7410",
+  "commit": "bf48a58e05fd6c681f54c08a9d7faaefd490f674",
   "files": [
     {
       "upstream": "scripts/ecosystem/verify-site-bag.mjs",
       "vendored": "src/verify-site-bag.mjs",
-      "sha256": "ec25fa11a96d2e1b6cc400869317966abbec4703272597f6968f0e3d8273ac27"
+      "sha256": "022ba3d17570fd90ec16854131c8f0ec65c8cb5215232f506351312c68c4c924"
     }
   ],
   "fixtures": [
