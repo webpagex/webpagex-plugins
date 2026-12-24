@@ -1,6 +1,6 @@
 {
   "repository": "webpagex/webpagex",
-  "commit": "bf48a58e05fd6c681f54c08a9d7faaefd490f674",
+  "commit": "a29cea4e1289773e3830d8c9729e8c97f8d57746",
   "files": [
     {
       "upstream": "scripts/ecosystem/verify-skill-bundle.mjs",
@@ -20,7 +20,7 @@
     {
       "upstream": "schemas/pcv.v1.json",
       "vendored": "schemas/pcv.v1.json",
-      "sha256": "b670c79a759822485194590e940c0a56c7a2c5f4bd7e2822e31e2e40b7d94c74"
+      "sha256": "9a62521764328de0d8220a4845a6a999615da10ff63f468a1200d94977865dc2"
     },
     {
       "upstream": "schemas/ecosystem/v1/skill-manifest.schema.json",
